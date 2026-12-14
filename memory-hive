@@ -18,7 +18,7 @@
 
 set -e
 
-MH_VERSION="3.1.0"
+MH_VERSION="3.2.0"
 
 # --- locate install root -----------------------------------------------------
 
@@ -2093,6 +2093,204 @@ for m, osname, ts, act in sorted(rows, key=lambda r: r[2], reverse=True):
 PYEOF
 }
 
+_mh_install_sync_agent() {
+    _os="$(uname -s 2>/dev/null || printf 'unknown')"
+    if [ "$_os" = "Darwin" ]; then
+        _plist_dir="$HOME/Library/LaunchAgents"
+        _plist="$_plist_dir/io.neural-forge.memory-hive-sync.plist"
+        mkdir -p "$_plist_dir"
+        cat > "$_plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.neural-forge.memory-hive-sync</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>$INSTALL_DIR/memory-hive</string>
+		<string>sync</string>
+		<string>now</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+		<key>HOME</key>
+		<string>$HOME</string>
+	</dict>
+	<key>StartInterval</key>
+	<integer>300</integer>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>$INSTALL_DIR/sync.log</string>
+	<key>StandardErrorPath</key>
+	<string>$INSTALL_DIR/sync.log</string>
+</dict>
+</plist>
+PLIST
+        launchctl bootout "gui/$(id -u)" "$_plist" >/dev/null 2>&1 || true
+        if launchctl bootstrap "gui/$(id -u)" "$_plist" >/dev/null 2>&1 || launchctl load -w "$_plist" >/dev/null 2>&1; then
+            printf '  [ok] 5-minute background auto-sync LaunchAgent installed (%s)\n' "$_plist"
+        else
+            printf '  [warn] wrote %s, but launchctl load failed — load it manually in a GUI session\n' "$_plist"
+        fi
+    else
+        printf '  [info] Add this cron line to sync every 5 minutes:\n'
+        printf '         */5 * * * * %s/memory-hive sync now >/dev/null 2>&1\n' "$INSTALL_DIR"
+    fi
+}
+
+mh_onboard() {
+    _mh_require_install
+    case "${1:-}" in
+        -h|--help)
+            cat <<'ONBHELP'
+Usage: memory-hive onboard [--join <git-url>]
+
+Interactive first-time setup for your primary computer:
+  1. Verifies detected AI tools and Memory Hive wiring
+  2. Sets up private multi-machine git sync (auto-creates repo via gh or uses your URL)
+  3. Installs 5-minute background auto-sync (macOS LaunchAgent / Linux cron hint)
+  4. Prints the copy-pasteable `memory-hive join <url>` command for your other computers
+ONBHELP
+            return 0 ;;
+        --join)
+            shift
+            mh_join "$@"
+            return $? ;;
+    esac
+
+    printf '\nMemory Hive — Guided Setup (Primary Computer)\n'
+    printf '=============================================\n\n'
+
+    # Step 1: Detect & wire AI tools
+    printf 'Step 1/4 — AI tools & local hive check\n'
+    if [ -f "$HIVE_DIR/.wired-platforms" ]; then
+        _wired="$(tr '\n' ' ' < "$HIVE_DIR/.wired-platforms" | sed 's/[[:space:]]*$//')"
+        printf '  [ok] Wired platforms: %s\n' "${_wired:-none yet}"
+    else
+        printf '  [info] Running platform detection...\n'
+        mh_platform_detect >/dev/null 2>&1 || true
+    fi
+    printf '  [ok] Hive directory: %s\n\n' "$HIVE_DIR"
+
+    # Step 2: Multi-machine sync
+    printf 'Step 2/4 — Multi-machine sync\n'
+    _sync_url=""
+    if [ -d "$HIVE_DIR/.git" ]; then
+        _sync_url="$(git -C "$HIVE_DIR" remote get-url origin 2>/dev/null || printf '')"
+        printf '  [ok] Sync is already configured: %s\n' "${_sync_url:-local repo}"
+        mh_sync now || true
+    else
+        printf '  Sync Memory Hive across multiple computers? [y/N]: '
+        read -r _ans </dev/tty 2>/dev/null || _ans="n"
+        case "$_ans" in
+            y|Y|yes|YES)
+                if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+                    _gh_user="$(gh api user --jq .login 2>/dev/null || printf '')"
+                    printf '  GitHub CLI is signed in%s. Auto-create private repo `memory-hive-data`? [Y/n]: ' \
+                        "${_gh_user:+ as $_gh_user}"
+                    read -r _mk </dev/tty 2>/dev/null || _mk="y"
+                    case "$_mk" in
+                        n|N|no|NO) : ;;
+                        *)
+                            gh repo create memory-hive-data --private \
+                                --description "Private multi-machine Memory Hive sync store" >/dev/null 2>&1 || true
+                            if [ -n "$_gh_user" ]; then
+                                _sync_url="https://github.com/$_gh_user/memory-hive-data.git"
+                            fi
+                            ;;
+                    esac
+                fi
+                if [ -z "$_sync_url" ]; then
+                    printf '  Paste your private git repo URL (e.g. https://github.com/you/memory-hive-data.git): '
+                    read -r _sync_url </dev/tty 2>/dev/null || _sync_url=""
+                fi
+                if [ -n "$_sync_url" ]; then
+                    mh_sync setup "$_sync_url"
+                    mh_sync now
+                else
+                    printf '  [skip] No URL provided — you can run `memory-hive sync setup <url>` later.\n'
+                fi
+                ;;
+            *)
+                printf '  [skip] Local-only mode. Run `memory-hive onboard` anytime to enable sync.\n'
+                ;;
+        esac
+    fi
+    printf '\n'
+
+    # Step 3: Background auto-sync
+    printf 'Step 3/4 — Background auto-sync\n'
+    if [ -d "$HIVE_DIR/.git" ]; then
+        printf '  Enable 5-minute background auto-sync on this computer? [Y/n]: '
+        read -r _bg </dev/tty 2>/dev/null || _bg="y"
+        case "$_bg" in
+            n|N|no|NO) printf '  [skip] Manual sync only (`memory-hive sync now`).\n' ;;
+            *) _mh_install_sync_agent ;;
+        esac
+    else
+        printf '  [skip] Background auto-sync requires Step 2 sync setup.\n'
+    fi
+    printf '\n'
+
+    # Step 4: Recall index + Add another computer card
+    printf 'Step 4/4 — Local recall index & next computer\n'
+    mh_recall build >/dev/null 2>&1 || true
+    printf '  [ok] Local HyperRecall index ready.\n\n'
+
+    if [ -n "$_sync_url" ]; then
+        printf 'To attach any additional computer, run these 2 commands on it:\n'
+        printf '  curl -fsSL https://raw.githubusercontent.com/TJCurnutte/memory-hive/main/install.sh | sh\n'
+        printf '  ~/.memory-hive/memory-hive join %s\n\n' "$_sync_url"
+    else
+        printf 'Setup complete! Run `memory-hive` anytime for status.\n\n'
+    fi
+}
+
+mh_join() {
+    _mh_require_install
+    case "${1:-}" in
+        -h|--help)
+            cat <<'JOINHELP'
+Usage: memory-hive join [<private-git-url>]
+
+Attach an additional computer to your existing Memory Hive sync repo:
+  1. Connects to your private hive git remote and pulls all existing data
+  2. Publishes this computer's presence (`memory-hive sync now`)
+  3. Builds the local HyperRecall search index
+  4. Offers to enable 5-minute background auto-sync
+  5. Lists all connected machines (`memory-hive machines`)
+JOINHELP
+            return 0 ;;
+    esac
+
+    _url="${1:-}"
+    if [ -z "$_url" ]; then
+        printf 'Paste your private Memory Hive git repo URL: '
+        read -r _url </dev/tty 2>/dev/null || _url=""
+    fi
+    [ -n "$_url" ] || _mh_die "usage: memory-hive join <private-git-url>"
+
+    printf '\nMemory Hive — Joining Existing Hive\n'
+    printf '===================================\n\n'
+    mh_sync setup "$_url"
+    mh_sync now
+    printf 'Building local HyperRecall search index...\n'
+    mh_recall build >/dev/null 2>&1 || true
+    printf 'Enable 5-minute background auto-sync on this computer? [Y/n]: '
+    read -r _bg </dev/tty 2>/dev/null || _bg="y"
+    case "$_bg" in
+        n|N|no|NO) printf '  [skip] Manual sync only (`memory-hive sync now`).\n' ;;
+        *) _mh_install_sync_agent ;;
+    esac
+    printf '\nConnected machines:\n'
+    mh_machines
+}
+
 # memory-hive uninstall [--apply]
 # Surgically unwire every integration the installer created: managed
 # blocks out of all platform config files (user content untouched), our
@@ -2348,6 +2546,9 @@ memory-hive — local-first memory for any agent, model, IDE, or harness.
 
 Three commands cover day-one use:
   memory-hive                         Show fast status (default with no args)
+  memory-hive onboard                 Guided first-time setup + multi-machine sync
+  memory-hive join <git-url>          Attach another computer to your synced hive
+  memory-hive machines                Show all synced computers & latest activity
   memory-hive do "task"               Start work: optimize, recall, skills, plan, cohort
   memory-hive done --agent <name>     Finish work: log + optional learning
 
@@ -6681,6 +6882,8 @@ case "$_verb" in
     mcp)      mh_mcp "$@" ;;
     sync)     mh_sync "$@" ;;
     machines) mh_machines "$@" ;;
+    onboard)  mh_onboard "$@" ;;
+    join)     mh_join "$@" ;;
     uninstall) mh_uninstall "$@" ;;
     reflect)  mh_reflect "$@" ;;
     seed)     mh_seed "$@" ;;

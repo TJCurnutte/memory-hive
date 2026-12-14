@@ -2169,12 +2169,12 @@ fi
 # Keep next steps small: install once, then update periodically.
 printf '\n'
 if [ "$WIZARD_RAN" -eq 0 ]; then
-    printf 'Next steps:\n'
+    printf 'Next step — Guided Setup:\n'
+    printf '  %s onboard                   # first computer: wire tools + multi-machine sync\n' "$_cli_prefix"
+    printf '  %s join <private-git-url>    # additional computer: attach to existing hive\n' "$_cli_prefix"
     printf '  %s status                    # one-screen receipt\n' "$_cli_prefix"
-    printf '  %s add <name> --role coder   # optional: add another agent\n' "$_cli_prefix"
-    printf '  %s update                    # later: refresh + maintain\n' "$_cli_prefix"
 else
-    printf 'CLI: %s (status|update|add|search|recall|help --advanced)\n' "$_cli_prefix"
+    printf 'CLI: %s (onboard|join|status|update|add|search|recall|help --advanced)\n' "$_cli_prefix"
 fi
 if [ "$COMMAND_SHIM_STATUS" = "installed-profile-path" ]; then
     printf 'Tip: open a new terminal to use `memory-hive` directly.\n'
