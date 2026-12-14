@@ -16,8 +16,10 @@ Protocol: MCP over stdio, newline-delimited JSON-RPC 2.0. No third-party
 imports — the same dependency envelope as HyperRecall (python3 only).
 """
 
+import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -37,6 +39,45 @@ def install_dir():
 
 INSTALL_DIR = install_dir()
 CLI = os.path.join(INSTALL_DIR, "memory-hive")
+
+_RECALL_MOD = None
+
+
+def _get_recall_module():
+    """Lazy-load memory_hive_recall in-process to avoid sh+python3 cold start."""
+    global _RECALL_MOD
+    if _RECALL_MOD is not None:
+        return _RECALL_MOD
+    if INSTALL_DIR not in sys.path:
+        sys.path.insert(0, INSTALL_DIR)
+    import memory_hive_recall  # noqa: E402
+
+    _RECALL_MOD = memory_hive_recall
+    return _RECALL_MOD
+
+
+def _trigger_sync_bg():
+    """Fire-and-forget background sync if the hive is git-backed."""
+    if os.environ.get("MEMORY_HIVE_NO_AUTO_SYNC") == "1":
+        return
+    if not os.path.isdir(os.path.join(HIVE_DIR, ".git")):
+        return
+    try:
+        subprocess.Popen(
+            ["sh", CLI, "sync", "now"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            env={**os.environ, "MEMORY_HIVE_DIR": INSTALL_DIR},
+        )
+    except Exception:
+        pass
+
+
+def _sanitize_name(raw):
+    s = raw.strip().lower().replace(" ", "-")
+    return re.sub(r"[^a-z0-9-]", "", s)
 
 
 def run_cli(args, stdin_text=None):
@@ -190,6 +231,14 @@ def call_tool(name, args):
         q = args.get("question")
         if not q:
             return False, "missing required parameter: question"
+        idx_path = os.path.join(HIVE_DIR, ".hivecode", "index.sqlite")
+        if os.path.isfile(idx_path):
+            try:
+                recall_mod = _get_recall_module()
+                payload = recall_mod.query_json(HIVE_DIR, q)
+                return True, str(payload)
+            except Exception:
+                pass
         ok, out = run_cli(["recall", q])
         if not ok:
             ok, out = run_cli(["query", q])
@@ -200,6 +249,18 @@ def call_tool(name, args):
         what = args.get("what")
         if not what:
             return False, "missing required parameter: what"
+        agent = args.get("agent") or os.environ.get("MEMORY_HIVE_AGENT_ID") or "main"
+        log_path = os.path.join(HIVE_DIR, "agents", agent, "log.md")
+        if os.path.isfile(log_path):
+            try:
+                today = datetime.date.today().strftime("%Y-%m-%d")
+                line = f"- {today} — {what}"
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+                _trigger_sync_bg()
+                return True, f"logged: {line}\n  -> {log_path}"
+            except Exception:
+                pass
         cmd = ["log", what]
         if args.get("agent"):
             cmd += ["--agent", args["agent"]]
@@ -226,6 +287,26 @@ def call_tool(name, args):
         event = args.get("event")
         if not event:
             return False, "missing required parameter: event"
+        agent = args.get("agent") or os.environ.get("MEMORY_HIVE_AGENT_ID") or "main"
+        source = _sanitize_name(args.get("source") or "sessions")
+        if source and os.path.isdir(HIVE_DIR):
+            try:
+                now = datetime.datetime.now()
+                today = now.strftime("%Y-%m-%d")
+                hm = now.strftime("%H:%M")
+                raw_dir = os.path.join(HIVE_DIR, "raw", source)
+                os.makedirs(raw_dir, exist_ok=True)
+                fpath = os.path.join(raw_dir, f"{today}.md")
+                if not os.path.isfile(fpath):
+                    with open(fpath, "w", encoding="utf-8") as f:
+                        f.write(f"# Workstream — {source} — {today}\n\n")
+                line = f"- {hm} — [{agent}] {event}"
+                with open(fpath, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+                _trigger_sync_bg()
+                return True, f"captured: {line}\n  -> {fpath}"
+            except Exception:
+                pass
         cmd = ["capture", event]
         if args.get("source"):
             cmd += ["--source", args["source"]]
