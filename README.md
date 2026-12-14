@@ -1,119 +1,81 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-    <img alt="Memory Hive" src="assets/logo-light.svg" width="420">
-  </picture>
+  <a href="https://hive.neural-forge.io">
+    <img alt="Memory Hive" src="assets/hive-mark-neon.svg" width="150">
+  </a>
+</p>
+
+<h1 align="center">Memory Hive</h1>
+
+<p align="center">
+  <strong>One shared local memory for all your AI tools.</strong>
 </p>
 
 <p align="center">
-  <em>Shared, continuously learning memory for every agent, model, IDE, and harness.</em>
-</p>
-
-<p align="center">
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-F59E0B.svg"></a>
-  <a href="https://github.com/TJCurnutte/memory-hive/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/TJCurnutte/memory-hive/ci.yml?branch=main&label=CI&color=F59E0B"></a>
-  <a href="https://github.com/TJCurnutte/memory-hive/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/TJCurnutte/memory-hive?color=14B8A6&label=release"></a>
-  <img alt="Shell: POSIX" src="https://img.shields.io/badge/shell-POSIX-lightgrey">
-  <a href="https://memoryhive.neural-forge.io"><img alt="Site: memoryhive.neural-forge.io" src="https://img.shields.io/badge/site-memoryhive.neural--forge.io-14B8A6"></a>
+  <a href="https://hive.neural-forge.io"><img alt="Website: hive.neural-forge.io" src="https://img.shields.io/badge/site-hive.neural--forge.io-8d6cff"></a>
+  <img alt="Version: 4.0.0" src="https://img.shields.io/badge/version-v4.0.0-2ee6ff">
+  <a href="https://github.com/TJCurnutte/memory-hive/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/TJCurnutte/memory-hive/ci.yml?branch=main&label=CI&color=39f5a8"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-ff5ca8"></a>
 </p>
 
 ---
 
-## What it is
+### Install it once.
+Memory Hive runs quietly in the background. Your tools—Antigravity, Factory, Claude Code, Cursor, Codex, Hermes, and any MCP client—pick up where you left off without daily commands.
 
-Memory Hive is a **local, file-backed memory layer** that works with any AI agent, model, IDE, or harness. It gives every agent a private silo and a shared hive, so tasks compound instead of starting from scratch.
+### Switch computers. Keep your place.
+Changes sync automatically through your private GitHub repository. Work on your laptop and your desktop knows what changed.
 
-No daemon. No account. No vendor lock-in.
+---
 
-## Install
+## Set up Memory Hive
 
-```bash
-curl -fsSL https://memoryhive.neural-forge.io/install.sh | sh
+### Step 1 — First computer
+```sh
+curl -fsSL https://hive.neural-forge.io/install.sh | sh
+memory-hive onboard
 ```
+*Keep the private repository URL from setup.*
 
-The installer creates `~/.memory-hive`, sets up the shared hive, and wires lightweight boot blocks into the agent platforms it finds on your machine.
-
-## Three commands
-
-Memory Hive v3 is built around three verbs:
-
-```bash
-memory-hive do "<task>"              # start work: optimize, recall, route skills, plan
-memory-hive done --agent <name>      # finish work: log + optional learning
-memory-hive status                   # see if the hive is healthy (fast)
+### Step 2 — Every other computer
+```sh
+curl -fsSL https://hive.neural-forge.io/install.sh | sh
+memory-hive join <your-private-repo-url>
 ```
+*Replace `<your-private-repo-url>` with the URL from Step 1.*
 
-Everything else still exists under the hood, but you rarely need it.
+---
 
-## Universal by design
+## What happens under the hood (v4.0)
 
-Memory Hive is intentionally **agnostic**:
+* **Unified Memory + Skill Recall (~13 ms):** Every MCP `ask_hive` call returns ranked, cited Markdown memories **and** matching installed `SKILL.md` paths across all your harnesses.
+* **Automatic Background Harvester & Auto-Distiller:** Incrementally indexes cross-harness memories, X/Twitter posts & skill provenance (`memory-hive ingest-x <url>`), and distills high-signal learnings automatically.
+* **Private Git Sync (`merge=union`):** Plain Markdown lives in `~/.memory-hive/hive/` and syncs via your private GitHub repo every 5 minutes and immediately after writes. Derived SQLite FTS5 indexes stay local.
+* **Zero cloud lock-in:** POSIX shell + Python 3 stdlib + SQLite.
 
-- **Any model** — the CLI returns plain text and JSON, so any LLM can call it.
-- **Any IDE** — boot blocks are one-line hooks that call `memory-hive`. The full contract lives in the CLI, not in your editor config.
-- **Any harness** — skills are markdown files, memory is markdown, the index is SQLite, and the transport is the filesystem.
-- **Any OS** — POSIX shell + Python 3. No compiled extensions.
-
-Works with Claude Code, Cursor, Codex, Windsurf, Devin, Hermes, aider, Continue, Goose, and anything else that can read files or run a shell command.
-
-## /cohort — 25-agent swarm
-
-For large tasks, run a 25-agent cohort:
-
-```bash
-memory-hive cohort "<task>" --agent <name>
-```
-
-It emits a ready-to-run plan with 25 specialist roles (planner, code, review, research, docs, QA, security, integration, release, etc.). The host IDE fans them out with its own subagent primitives — Devin `run_subagent`, Claude Tasks, Cursor Composer, and so on — so it stays portable.
-
-## How it works
-
-```
+```text
 ~/.memory-hive/
 ├── hive/
-│   ├── agents/<name>/      # private silos (log, memory, context)
-│   ├── learnings/raw/      # raw per-agent lessons
-│   ├── learnings/distilled/# promoted shared lessons
-│   ├── knowledge/          # shared facts and human context
-│   └── .hivecode/          # auto-built SQLite index
-├── memory-hive             # the CLI
-├── memory_hive_orchestrate.py
-├── memory_hive_recall.py
-└── templates/skills/       # IDE-agnostic skill templates
+│   ├── agents/<name>/        # private agent silos (log, memory, context)
+│   ├── learnings/raw/        # raw per-agent & X/Twitter lessons
+│   ├── learnings/distilled/  # auto-distilled shared rules
+│   ├── knowledge/            # shared facts, X intel, fleet memory
+│   ├── machines/             # live presence per synced computer
+│   └── .hivecode/            # local SQLite FTS5/SimHash index (gitignored)
+├── memory-hive               # CLI (onboard, join, machines, harvest, ingest-x)
+├── memory_hive_mcp.py        # in-process stdio MCP server
+├── memory_hive_recall.py     # HyperRecall SQLite FTS5 + skill router
+└── memory_hive_harvester.py  # cross-harness & X/Twitter harvester
 ```
 
-The loop is simple:
+---
 
-1. **Read** — agents hydrate from the shared hive + their private silo.
-2. **Work** — `memory-hive do` optimizes the prompt, runs HyperRecall, matches skills, and builds a plan.
-3. **Write** — `memory-hive done` logs the work and writes reusable learnings.
-4. **Curate** — the `main` curator promotes verified lessons into shared knowledge.
-
-## Quick start
-
-```bash
-# 1. Install
-curl -fsSL https://memoryhive.neural-forge.io/install.sh | sh
-
-# 2. Add an agent
-memory-hive add coder --role coder
-
-# 3. Start work
-memory-hive do "refactor the auth module" --agent coder
-
-# 4. Run a 25-agent cohort
-memory-hive cohort "ship auth v2" --agent coder
-
-# 5. Finish work
-memory-hive done --agent coder --log "refactored auth" --learn "Always hash passwords with Argon2id."
-```
-
-## Why this is different
-
-- **No bloated boot blocks** — v3 moves the contract out of your IDE settings and into the CLI. One line per IDE, one source of truth.
-- **Fast status** — `memory-hive status` is instant; run `memory-hive status --full` for a deeper check.
-- **Structured prompt optimization** — `memory-hive do` preserves GOAL, CONSTRAINTS, SUCCESS CRITERIA, OUTPUT, and code examples instead of stripping them.
-- **Cohort-first** — `/cohort` gives you a full implementation team without tying you to a single platform's swarm feature.
+<p align="center">
+  <a href="https://hive.neural-forge.io"><strong>hive.neural-forge.io</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://traviscurnutte.io"><strong>Travis Curnutte</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://neural-forge.io"><strong>Neural Forge</strong></a>
+</p>
 
 ## License
 

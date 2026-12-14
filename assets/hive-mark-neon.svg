@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 280" width="280" height="280" role="img" aria-label="Memory Hive">
+  <defs>
+    <radialGradient id="stage-bg" cx="50%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#181f33"/>
+      <stop offset="55%" stop-color="#0a0e18"/>
+      <stop offset="100%" stop-color="#04060b"/>
+    </radialGradient>
+    <radialGradient id="neon-aura" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#9b6bff" stop-opacity="0.45"/>
+      <stop offset="45%" stop-color="#2ee6ff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#04060b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hive-neon-grad" x1="50" y1="46" x2="230" y2="234" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9b6bff"/>
+      <stop offset="34%" stop-color="#ff5ca8"/>
+      <stop offset="68%" stop-color="#2ee6ff"/>
+      <stop offset="100%" stop-color="#39f5a8"/>
+    </linearGradient>
+    <linearGradient id="hive-glass" x1="60" y1="44" x2="180" y2="152" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.52"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="hive-cutout">
+      <rect width="280" height="280" fill="#fff"/>
+      <rect x="92" y="92" width="96" height="96" rx="24" fill="#000"/>
+    </mask>
+  </defs>
+  <rect x="8" y="8" width="264" height="264" rx="56" fill="url(#stage-bg)" stroke="rgba(255,255,255,0.14)" stroke-width="2"/>
+  <circle cx="140" cy="140" r="118" fill="url(#neon-aura)"/>
+  <g mask="url(#hive-cutout)" transform="translate(0, 8)" opacity="0.5">
+    <rect x="46" y="46" width="188" height="188" rx="50" fill="#140e24"/>
+  </g>
+  <g mask="url(#hive-cutout)">
+    <rect x="46" y="46" width="188" height="188" rx="50" fill="url(#hive-neon-grad)"/>
+    <path d="M74 48h68c44 0 76 24 88 64-38-18-84-18-136 2-20 8-35 18-46 28 2-52 10-80 26-94Z" fill="url(#hive-glass)"/>
+  </g>
+  <rect x="47" y="47" width="186" height="186" rx="49" fill="none" stroke="rgba(255,255,255,0.45)" stroke-width="2.5"/>
+  <rect x="92" y="92" width="96" height="96" rx="24" fill="none" stroke="#ffffff" stroke-opacity="0.72" stroke-width="3"/>
+</svg>
