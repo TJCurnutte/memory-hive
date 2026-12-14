@@ -1,5 +1,5 @@
 #!/bin/sh
-# shellcheck disable=SC2269,SC2016  # /Users/curnutte/.memory-hive/hive//Users/curnutte/.memory-hive self-assigns are
+# shellcheck disable=SC2269,SC2016  # /Users/traviscurnutte/.memory-hive/hive//Users/traviscurnutte/.memory-hive self-assigns are
 # template placeholders rendered by install.sh; backticks in printf are
 # literal markdown.
 # Memory Hive SessionStart hook (installed by install.sh, paths rendered).
@@ -11,8 +11,8 @@
 
 [ "${MEMORY_HIVE_HOOKS_DISABLE:-0}" = "1" ] && exit 0
 
-HIVE_DIR="/Users/curnutte/.memory-hive/hive"
-INSTALL_DIR="/Users/curnutte/.memory-hive"
+HIVE_DIR="/Users/traviscurnutte/.memory-hive/hive"
+INSTALL_DIR="/Users/traviscurnutte/.memory-hive"
 AGENT="${MEMORY_HIVE_AGENT_ID:-main}"
 
 [ -d "$HIVE_DIR" ] || exit 0
@@ -24,7 +24,7 @@ CTX_FILE="$(mktemp 2>/dev/null)" || exit 0
 trap 'rm -f "$CTX_FILE"' EXIT INT TERM
 
 {
-    if ! sh "$INSTALL_DIR/memory-hive" recall bundle "session hydrate for $AGENT" --for-agent "$AGENT" --max-tokens 1200 --cache 2>/dev/null; then
+    if ! sh "$INSTALL_DIR/memory-hive" recall bundle "distilled rules active projects machines skills" --max-tokens 1200 --cache 2>/dev/null; then
         if ! sh "$INSTALL_DIR/memory-hive" bundle --for "$AGENT" --max-tokens 1200 2>/dev/null; then
             sed -n '1,40p' "$HIVE_DIR/index.md" 2>/dev/null
         fi

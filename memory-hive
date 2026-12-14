@@ -18,7 +18,7 @@
 
 set -e
 
-MH_VERSION="3.2.0"
+MH_VERSION="4.0.0"
 
 # --- locate install root -----------------------------------------------------
 
@@ -1957,6 +1957,12 @@ GIGN
             ;;
         now|presence)
             _sync_require_own
+            if [ -f "$INSTALL_DIR/memory_hive_harvester.py" ]; then
+                python3 "$INSTALL_DIR/memory_hive_harvester.py" harvest --hive "$HIVE_DIR" >/dev/null 2>&1 || :
+            fi
+            if [ -f "$INSTALL_DIR/memory_hive_recall.py" ]; then
+                python3 "$INSTALL_DIR/memory_hive_recall.py" update --hive "$HIVE_DIR" >/dev/null 2>&1 || :
+            fi
             _mh_write_presence
             _sgit add -A
             if ! _sgit diff-index --quiet HEAD -- 2>/dev/null; then
@@ -6880,6 +6886,8 @@ case "$_verb" in
     learn)    mh_learn "$@" ;;
     capture)  mh_capture "$@" ;;
     mcp)      mh_mcp "$@" ;;
+    harvest)  _mh_require_install; python3 "$INSTALL_DIR/memory_hive_harvester.py" harvest --hive "$HIVE_DIR" "$@" ;;
+    ingest-x) _mh_require_install; python3 "$INSTALL_DIR/memory_hive_harvester.py" ingest-x "$@" --hive "$HIVE_DIR" ;;
     sync)     mh_sync "$@" ;;
     machines) mh_machines "$@" ;;
     onboard)  mh_onboard "$@" ;;

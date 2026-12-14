@@ -23,6 +23,28 @@ from typing import Iterable
 DATE_RE = re.compile(r"(20\d{2})[-/](\d{2})[-/](\d{2})")
 WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{2,}")
 SECRET_RE = re.compile(r"sk-[A-Za-z0-9]{12,}|FAKE_DO_NOT_USE_[A-Za-z0-9_-]+|[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{20,}")
+STOPWORDS = {
+    "the", "and", "for", "with", "this", "that", "from", "into", "about", "what",
+    "how", "when", "where", "which", "who", "why", "are", "was", "were", "have",
+    "has", "had", "not", "but", "can", "could", "should", "would", "will", "just",
+    "your", "our", "you", "they", "them", "their", "its", "all", "any", "more",
+    "some", "than", "then", "also", "been", "being", "use", "using", "used",
+    "things", "stuff", "make", "made", "need", "want", "like", "get", "see",
+}
+
+
+def _simhash64(text: str) -> str:
+    """Compute a 64-bit token SimHash hex digest."""
+    v = [0] * 64
+    for tok in set(w.lower() for w in WORD_RE.findall(text) if w.lower() not in STOPWORDS):
+        h = int(hashlib.md5(tok.encode("utf-8")).hexdigest()[:16], 16)
+        for i in range(64):
+            v[i] += 1 if (h >> i) & 1 else -1
+    out = 0
+    for i in range(64):
+        if v[i] > 0:
+            out |= 1 << i
+    return f"{out:016x}"
 
 
 @dataclass(frozen=True)
@@ -312,7 +334,7 @@ def make_code(chunk: Chunk, agent: str, used: dict[str, int] | None = None) -> s
 
 
 def iter_markdown_files(hive_root: Path) -> Iterable[Path]:
-    skip = {".git", ".hivecode", "node_modules", "__pycache__"}
+    skip = {".git", ".hivecode", ".checkpoints", "_archive", "_archived", "node_modules", "__pycache__"}
     for path in sorted(hive_root.rglob("*.md")):
         if not any(part in skip for part in path.parts):
             yield path
@@ -404,9 +426,7 @@ def _index_markdown_file(
         con.execute("INSERT INTO codes(chunk_id, code, checksum) VALUES(?, ?, ?)", (chunk_id, code, checksum))
         if fts5 == "available":
             con.execute("INSERT INTO chunks_fts(rowid, text, heading_path, rel_path) VALUES(?, ?, ?, ?)", (chunk_id, chunk.text, chunk.heading_path, rel_path))
-        for token in sorted(set(w.lower() for w in WORD_RE.findall(chunk.text))):
-            con.execute("INSERT INTO tokens(chunk_id, token, weight) VALUES(?, ?, ?)", (chunk_id, token, 1.0))
-        con.execute("INSERT INTO sketches(chunk_id, simhash64) VALUES(?, ?)", (chunk_id, _sha256(chunk.text.lower().encode("utf-8"))[:16]))
+        con.execute("INSERT INTO sketches(chunk_id, simhash64) VALUES(?, ?)", (chunk_id, _simhash64(chunk.text)))
         codes.append(CodeRecord(code, chunk.source_key, rel_path, chunk.start_line, chunk.end_line, checksum))
     return record, chunks, codes
 
@@ -464,6 +484,10 @@ def build_index(hive_root: str | os.PathLike[str], *, force: bool = False) -> Bu
             chunks.extend(file_chunks)
             codes.extend(file_codes)
         con.commit()
+    try:
+        build_skill_index(root)
+    except Exception:
+        pass
     return BuildResult(root, db_path, files, chunks, codes)
 
 
@@ -603,23 +627,10 @@ def gc_index(hive_root: str | os.PathLike[str]) -> dict[str, int]:
     if not stale:
         return {"removed_files": 0}
     try:
-        conn = _connect_existing(root)
-        for stale_path in stale:
-            # Remove chunks for this file path
-            rows = conn.execute(
-                "SELECT id FROM chunks WHERE path = ?", (str(stale_path),)
-            ).fetchall()
-            chunk_ids = [r[0] for r in rows]
-            for cid in chunk_ids:
-                try:
-                    conn.execute("DELETE FROM fts WHERE rowid = ?", (cid,))
-                except sqlite3.OperationalError:
-                    pass
-                conn.execute("DELETE FROM tokens WHERE chunk_id = ?", (cid,))
-            conn.execute("DELETE FROM chunks WHERE path = ?", (str(stale_path),))
-            removed += 1
-        conn.commit()
-        conn.close()
+        with _connect_existing(root) as conn:
+            for stale_path in stale:
+                removed += _delete_indexed_file(conn, str(stale_path))
+            conn.commit()
     except Exception:
         # Fall back to full rebuild if incremental cleanup fails
         build_index(root, force=True)
@@ -629,6 +640,29 @@ def gc_index(hive_root: str | os.PathLike[str]) -> dict[str, int]:
 
 def _citation(row: sqlite3.Row) -> Citation:
     return Citation(row["rel_path"], int(row["start_line"]), int(row["end_line"]), int(row["start_byte"]), int(row["end_byte"]), row["agent"], row["kind"])
+
+
+def _query_terms(text: str) -> list[str]:
+    raw = [w.lower() for w in WORD_RE.findall(text)]
+    filtered = [w for w in raw if w not in STOPWORDS]
+    return filtered or raw
+
+
+def _authority_multiplier(rel_path: str, kind: str) -> float:
+    rp = rel_path.lower()
+    if kind in ("knowledge", "distilled") or rp.startswith(("knowledge/", "learnings/distilled/")):
+        mult = 2.6
+    elif rp.endswith("memory.md") or rp.endswith("writing-voice.md"):
+        mult = 2.0
+    elif kind == "learning" or rp.startswith("learnings/raw/"):
+        mult = 1.35
+    else:
+        mult = 0.85
+    if "2026-12" in rp:
+        mult *= 1.15
+    elif "2026-10" in rp or "2026-11" in rp:
+        mult *= 1.08
+    return mult
 
 
 def _score(text: str, heading: str, rel_path: str, q_terms: list[str]) -> float:
@@ -643,16 +677,18 @@ def _score(text: str, heading: str, rel_path: str, q_terms: list[str]) -> float:
 
 
 def _fts_query_text(text: str) -> str:
-    terms = [w.lower() for w in WORD_RE.findall(text)]
+    terms = _query_terms(text)
     # Quote tokens so hyphenated user phrases split into safe FTS terms instead
     # of being parsed as column/filter syntax.
     return " OR ".join(f'"{t}"' for t in terms) if terms else text.replace('"', ' ')
 
 
 def _query_rows(hive_root: str | os.PathLike[str], text: str, *, limit: int, for_agent: str | None = None, use_fts: bool = True) -> list[sqlite3.Row]:
-    terms = [w.lower() for w in WORD_RE.findall(text)]
+    terms = _query_terms(text)
+    cand_limit = max(limit * 10, 50)
     with _connect_existing(hive_root) as con:
         status = str(con.execute("SELECT value FROM meta WHERE key='fts5'").fetchone()[0])
+        rows: list[sqlite3.Row] = []
         if use_fts and status == "available" and terms:
             sql = """SELECT ch.id AS chunk_id, co.code, ch.text, ch.heading_path, ch.start_line, ch.end_line, ch.start_byte, ch.end_byte, f.rel_path, f.kind, f.agent, bm25(chunks_fts) AS bm25_score
                      FROM chunks_fts
@@ -665,23 +701,49 @@ def _query_rows(hive_root: str | os.PathLike[str], text: str, *, limit: int, for
                 sql += " AND f.agent = ?"
                 params.append(for_agent)
             sql += " ORDER BY bm25_score ASC, f.rel_path ASC, ch.start_line ASC LIMIT ?"
-            params.append(limit)
+            params.append(cand_limit)
             rows = con.execute(sql, params).fetchall()
-            if rows:
-                return rows
-        sql = """SELECT ch.id AS chunk_id, co.code, ch.text, ch.heading_path, ch.start_line, ch.end_line, ch.start_byte, ch.end_byte, f.rel_path, f.kind, f.agent
-                 FROM chunks ch JOIN files f ON f.id=ch.file_id JOIN codes co ON co.chunk_id=ch.id"""
-        params = []
-        if for_agent:
-            sql += " WHERE f.agent = ?"
-            params.append(for_agent)
-        rows = con.execute(sql, params).fetchall()
+        if not rows:
+            sql = """SELECT ch.id AS chunk_id, co.code, ch.text, ch.heading_path, ch.start_line, ch.end_line, ch.start_byte, ch.end_byte, f.rel_path, f.kind, f.agent
+                     FROM chunks ch JOIN files f ON f.id=ch.file_id JOIN codes co ON co.chunk_id=ch.id"""
+            params = []
+            if for_agent:
+                sql += " WHERE f.agent = ?"
+                params.append(for_agent)
+            rows = con.execute(sql, params).fetchall()
+
+        # Hebbian access_log boost
+        access_counts: dict[int, int] = {}
+        try:
+            for cid, cnt in con.execute("SELECT chunk_id, COUNT(*) FROM access_log GROUP BY chunk_id"):
+                access_counts[int(cid)] = int(cnt)
+        except sqlite3.OperationalError:
+            pass
+
     ranked = []
     for row in rows:
-        score = _score(row["text"], row["heading_path"], row["rel_path"], terms)
-        if score > 0:
-            ranked.append((score, row))
+        base = _score(row["text"], row["heading_path"], row["rel_path"], terms)
+        if base <= 0:
+            continue
+        mult = _authority_multiplier(row["rel_path"], row["kind"])
+        hebbian = 1.0 + 0.05 * math.log1p(access_counts.get(int(row["chunk_id"]), 0))
+        ranked.append((base * mult * hebbian, row))
+
     ranked.sort(key=lambda x: (-x[0], x[1]["rel_path"], x[1]["start_line"]))
+
+    # Per-file diversity cap so one large log.md doesn't crowd out diverse memories
+    if limit <= 10:
+        out: list[sqlite3.Row] = []
+        per_file: dict[str, int] = {}
+        for _, row in ranked:
+            rp = row["rel_path"]
+            if per_file.get(rp, 0) >= 2:
+                continue
+            per_file[rp] = per_file.get(rp, 0) + 1
+            out.append(row)
+            if len(out) >= limit:
+                break
+        return out
     return [r for _, r in ranked[:limit]]
 
 
@@ -700,13 +762,26 @@ def _backend_status(hive_root: str | os.PathLike[str], use_fts: bool = True) -> 
 
 def query(hive_root: str | os.PathLike[str], text: str, *, limit: int = 5, for_agent: str | None = None, use_fts: bool = True) -> list[QueryResult]:
     rows = _query_rows(hive_root, text, limit=limit, for_agent=for_agent, use_fts=use_fts)
-    terms = [w.lower() for w in WORD_RE.findall(text)]
+    terms = _query_terms(text)
     backend, _ = _backend_status(hive_root, use_fts=use_fts)
     reason = "fts5-term-match" if backend == "fts5" else "lexical-term-match"
     out: list[QueryResult] = []
     for row in rows:
-        score = _score(row["text"], row["heading_path"], row["rel_path"], terms)
-        out.append(QueryResult(int(row["chunk_id"]), row["code"], score, reason, _citation(row), _redact(row["text"])))
+        score = _score(row["text"], row["heading_path"], row["rel_path"], terms) * _authority_multiplier(row["rel_path"], row["kind"])
+        out.append(QueryResult(int(row["chunk_id"]), row["code"], round(score, 2), reason, _citation(row), _redact(row["text"])))
+    if out:
+        try:
+            qhash = _sha256(text.encode("utf-8"))[:16]
+            ts = datetime.now(timezone.utc).isoformat()
+            with _connect_existing(hive_root) as con:
+                for r in out:
+                    con.execute(
+                        "INSERT INTO access_log(ts, query_hash, chunk_id, action, agent, task_kind) VALUES(?, ?, ?, ?, ?, ?)",
+                        (ts, qhash, r.chunk_id, "query", for_agent or "-", "recall"),
+                    )
+                con.commit()
+        except sqlite3.OperationalError:
+            pass
     return out
 
 
@@ -759,11 +834,17 @@ def _resolve_path_lines(hive_root: str | os.PathLike[str], code: str) -> Resolve
 
 def query_json(hive_root: str | os.PathLike[str], text: str, *, limit: int = 5, for_agent: str | None = None, use_fts: bool = True) -> dict[str, object]:
     backend, fallback = _backend_status(hive_root, use_fts=use_fts)
+    matched_skills = []
+    try:
+        matched_skills = [s for s in query_skills(hive_root, text, limit=5) if float(s.get("score", 0.0)) > 0]
+    except Exception:
+        pass
     return {
         "query": text,
         "backend": backend,
         "fallback": fallback,
         "index": asdict(index_status(hive_root)),
+        "matched_skills": matched_skills,
         "results": [
             {"code": r.code, "score": r.score, "reason": r.reason, "citation": asdict(r.citation), "snippet": r.snippet}
             for r in query(hive_root, text, limit=limit, for_agent=for_agent, use_fts=use_fts)
@@ -842,11 +923,14 @@ def _parse_skill_frontmatter(text: str) -> dict[str, str]:
 
 def _default_skill_roots() -> list[tuple[str, Path]]:
     return [
-        ("hermes", Path(os.environ.get("HERMES_SKILLS_DIR") or (Path.home() / ".hermes" / "skills"))),
-        ("cursor", Path.home() / ".cursor" / "skills"),
-        ("claude", Path.home() / ".claude" / "skills"),
-        ("codex", Path.home() / ".codex" / "skills"),
         ("agents", Path.home() / ".agents" / "skills"),
+        ("factory", Path.home() / ".factory" / "skills"),
+        ("hermes", Path(os.environ.get("HERMES_SKILLS_DIR") or (Path.home() / ".hermes" / "skills"))),
+        ("antigravity-builtin", Path.home() / ".gemini" / "antigravity" / "builtin" / "skills"),
+        ("antigravity-plugins", Path.home() / ".gemini" / "config" / "plugins"),
+        ("claude", Path.home() / ".claude" / "skills"),
+        ("cursor", Path.home() / ".cursor" / "skills"),
+        ("codex", Path.home() / ".codex" / "skills"),
     ]
 
 
@@ -862,6 +946,39 @@ def build_skill_index(hive_root: str | os.PathLike[str], *, skills_root: str | o
             if resolved.exists() and resolved not in seen:
                 seen.add(resolved)
                 skill_roots.append((label, resolved))
+    by_name: dict[str, dict[str, object]] = {}
+    for label, skills in skill_roots:
+        if not skills.exists():
+            continue
+        for path in sorted(skills.rglob("SKILL.md")):
+            if any(part in (".archive", "node_modules", ".git") for part in path.parts):
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            meta = _parse_skill_frontmatter(text)
+            name = (meta.get("name") or path.parent.name).strip()
+            key = name.lower()
+            desc = meta.get("description", "").strip()
+            home_str = str(Path.home())
+            p_str = str(path)
+            display_path = ("~" + p_str[len(home_str):]) if p_str.startswith(home_str) else p_str
+            if key in by_name:
+                platforms = by_name[key]["platforms"]
+                assert isinstance(platforms, list)
+                if label not in platforms:
+                    platforms.append(label)
+                continue
+            by_name[key] = {
+                "name": name,
+                "rel_path": display_path,
+                "desc": desc,
+                "extra_tags": meta.get("tags", ""),
+                "platforms": [label],
+                "text": text,
+                "sha": _sha256(text.encode("utf-8")),
+            }
     with _connect_existing(root) as con:
         con.execute("DELETE FROM skills")
         try:
@@ -869,46 +986,80 @@ def build_skill_index(hive_root: str | os.PathLike[str], *, skills_root: str | o
         except sqlite3.OperationalError:
             pass
         count = 0
-        for label, skills in skill_roots:
-            if not skills.exists():
-                continue
-            for path in sorted(skills.rglob("SKILL.md")):
-                text = path.read_text(encoding="utf-8")
-                meta = _parse_skill_frontmatter(text)
-                name = meta.get("name") or path.parent.name
-                desc = f"[{label}] {meta.get('description', '')}".strip()
-                tags = meta.get("tags", "")
-                rel = f"{label}/{path.relative_to(skills).as_posix()}"
-                sha = _sha256(text.encode("utf-8"))
-                cur = con.execute("INSERT INTO skills(name, rel_path, description, tags, text, sha256) VALUES(?, ?, ?, ?, ?, ?)", (name, rel, desc, tags, text, sha))
-                try:
-                    con.execute("INSERT INTO skill_fts(rowid, name, description, tags, text, rel_path) VALUES(?, ?, ?, ?, ?, ?)", (int(cur.lastrowid), name, desc, tags, text, rel))
-                except sqlite3.OperationalError:
-                    pass
-                count += 1
+        for item in sorted(by_name.values(), key=lambda d: str(d["name"]).lower()):
+            platforms = ",".join(item["platforms"])  # type: ignore[arg-type]
+            tags = f"{platforms} {item['extra_tags']}".strip()
+            desc = f"[{platforms}] {item['desc']}".strip()
+            cur = con.execute(
+                "INSERT INTO skills(name, rel_path, description, tags, text, sha256) VALUES(?, ?, ?, ?, ?, ?)",
+                (item["name"], item["rel_path"], desc, tags, item["text"], item["sha"]),
+            )
+            try:
+                con.execute(
+                    "INSERT INTO skill_fts(rowid, name, description, tags, text, rel_path) VALUES(?, ?, ?, ?, ?, ?)",
+                    (int(cur.lastrowid), item["name"], desc, tags, item["text"], item["rel_path"]),
+                )
+            except sqlite3.OperationalError:
+                pass
+            count += 1
         con.commit()
     return {"skills": count}
 
 
+SKILL_SYNONYMS = {
+    "ui": ("design", "taste", "creative-ui-libraries", "no-ai-ui-fluff", "motion-design", "extract-taste"),
+    "landing": ("design", "taste", "creative-ui-libraries", "no-ai-ui-fluff", "motion-design"),
+    "frontend": ("design", "creative-ui-libraries", "no-ai-ui-fluff", "react-best-practices"),
+    "animation": ("motion-design", "creative-ui-libraries"),
+    "motion": ("motion-design", "creative-ui-libraries"),
+    "polish": ("extract-taste", "no-ai-ui-fluff", "creative-ui-libraries", "motion-design"),
+    "css": ("creative-ui-libraries", "no-ai-ui-fluff"),
+    "kalshi": ("kalshi-current-tick", "kalshi-entry-margin", "kalshi-live-close", "kalshi-pin-close"),
+    "15m": ("kalshi-current-tick", "kalshi-entry-margin", "kalshi-live-close", "kalshi-pin-close"),
+    "strike": ("kalshi-entry-margin", "kalshi-pin-close"),
+    "swarm": ("cohort", "run-workflow"),
+    "team": ("cohort",),
+    "verify": ("verify-claims", "verification"),
+    "fixed": ("verify-claims",),
+    "vilya": ("vilya-orchestrator",),
+    "deck": ("vilya-orchestrator",),
+    "x": ("xurl", "x-intel"),
+    "twitter": ("xurl", "x-intel"),
+    "tweet": ("xurl", "x-intel"),
+}
+
+
 def query_skills(hive_root: str | os.PathLike[str], text: str, *, limit: int = 5) -> list[dict[str, object]]:
-    terms = [w.lower() for w in WORD_RE.findall(text)]
+    base_terms = _query_terms(text)
+    expanded = list(base_terms)
+    for t in base_terms:
+        for syn in SKILL_SYNONYMS.get(t, ()):
+            if syn not in expanded:
+                expanded.append(syn)
+    expanded_text = " ".join(expanded)
     with _connect_existing(hive_root) as con:
         rows = []
         try:
-            rows = con.execute("""SELECT s.name, s.rel_path, s.description, s.tags, s.text, bm25(skill_fts) AS bm25_score
-                                  FROM skill_fts JOIN skills s ON s.id=skill_fts.rowid
-                                  WHERE skill_fts MATCH ? ORDER BY bm25_score ASC LIMIT ?""", (_fts_query_text(text), limit)).fetchall()
+            rows = con.execute(
+                """SELECT s.name, s.rel_path, s.description, s.tags, s.text, bm25(skill_fts) AS bm25_score
+                   FROM skill_fts JOIN skills s ON s.id=skill_fts.rowid
+                   WHERE skill_fts MATCH ? ORDER BY bm25_score ASC LIMIT ?""",
+                (_fts_query_text(expanded_text), max(limit * 4, 20)),
+            ).fetchall()
         except sqlite3.OperationalError:
             pass
         if not rows:
             rows = con.execute("SELECT name, rel_path, description, tags, text FROM skills").fetchall()
     ranked = []
     for row in rows:
-        hay = " ".join(str(row[k]) for k in row.keys() if k in {"name", "rel_path", "description", "tags", "text"}).lower()
-        score = sum(hay.count(t) * 3 for t in terms)
-        if row["name"].lower() in hay:
-            score += 1
-        if score > 0 or "bm25_score" in row.keys():
+        name_l = row["name"].lower()
+        desc_l = (row["description"] or "").lower()
+        hay = f"{name_l} {desc_l} {(row['tags'] or '').lower()}"
+        score = sum(hay.count(t) * 4 for t in base_terms)
+        score += sum(hay.count(t) * 2 for t in expanded if t not in base_terms)
+        if name_l in expanded:
+            score += 8
+        if score > 0:
             ranked.append((score, row))
     ranked.sort(key=lambda x: (-x[0], x[1]["name"]))
     return [{"name": r["name"], "rel_path": r["rel_path"], "description": r["description"], "score": float(score)} for score, r in ranked[:limit]]

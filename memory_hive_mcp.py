@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 SERVER_VERSION = "1.0"
 FALLBACK_PROTOCOL = "2024-11-05"
@@ -41,6 +42,8 @@ INSTALL_DIR = install_dir()
 CLI = os.path.join(INSTALL_DIR, "memory-hive")
 
 _RECALL_MOD = None
+_HARVESTER_MOD = None
+_LAST_UPDATE_CHECK = 0.0
 
 
 def _get_recall_module():
@@ -54,6 +57,19 @@ def _get_recall_module():
 
     _RECALL_MOD = memory_hive_recall
     return _RECALL_MOD
+
+
+def _get_harvester_module():
+    """Lazy-load memory_hive_harvester in-process."""
+    global _HARVESTER_MOD
+    if _HARVESTER_MOD is not None:
+        return _HARVESTER_MOD
+    if INSTALL_DIR not in sys.path:
+        sys.path.insert(0, INSTALL_DIR)
+    import memory_hive_harvester  # noqa: E402
+
+    _HARVESTER_MOD = memory_hive_harvester
+    return _HARVESTER_MOD
 
 
 def _trigger_sync_bg():
@@ -101,20 +117,38 @@ TOOLS = [
     {
         "name": "ask_hive",
         "description": (
-            "Ask Memory Hive a question and get ranked, cited context from "
-            "the shared hive and agent silos (decisions, learnings, logs, "
-            "preferences from past sessions). Use when the user references "
-            "prior work, 'last time', lessons, or preferences."
+            "Query Memory Hive for ranked, cited memories (decisions, X/Twitter "
+            "intel, Hermes/Command Deck context, bug fixes, preferences) AND "
+            "matching installed skills (SKILL.md paths across all harnesses). "
+            "Call proactively at the start of non-trivial tasks or whenever "
+            "prior work, X posts, or specialized skills may apply."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "question": {
                     "type": "string",
-                    "description": "Natural-language question or search terms.",
+                    "description": "Natural-language question, task description, or search terms.",
                 },
             },
             "required": ["question"],
+        },
+    },
+    {
+        "name": "hive_ingest_x",
+        "description": (
+            "Ingest an X/Twitter post URL into Memory Hive (zero-auth via "
+            "syndication) as a searchable learning card."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Full x.com or twitter.com status URL.",
+                },
+            },
+            "required": ["url"],
         },
     },
     {
@@ -234,9 +268,32 @@ def call_tool(name, args):
         idx_path = os.path.join(HIVE_DIR, ".hivecode", "index.sqlite")
         if os.path.isfile(idx_path):
             try:
+                global _LAST_UPDATE_CHECK
                 recall_mod = _get_recall_module()
+                now = time.monotonic()
+                if now - _LAST_UPDATE_CHECK > 15.0:
+                    _LAST_UPDATE_CHECK = now
+                    recall_mod.update_index(HIVE_DIR)
                 payload = recall_mod.query_json(HIVE_DIR, q)
-                return True, str(payload)
+                lines = []
+                skills = payload.get("matched_skills") or []
+                if skills:
+                    lines.append("## Matching Skills (read SKILL.md when relevant)")
+                    for sk in skills:
+                        desc = str(sk.get("description") or "")[:140]
+                        lines.append(f"- **{sk['name']}** (`{sk['rel_path']}`) — {desc}")
+                    lines.append("")
+                results = payload.get("results") or []
+                lines.append("## Recalled Hive Memories")
+                if not results:
+                    lines.append("(no matching memories found)")
+                else:
+                    for r in results:
+                        cit = r.get("citation") or {}
+                        loc = f"{cit.get('rel_path', '?')}:{cit.get('start_line', 0)}-{cit.get('end_line', 0)}"
+                        snip = str(r.get("snippet") or "").strip()
+                        lines.append(f"- **[{r.get('code', '')}]** `{loc}` (score {r.get('score', 0)})\n  {snip}")
+                return True, "\n".join(lines)
             except Exception:
                 pass
         ok, out = run_cli(["recall", q])
@@ -245,6 +302,23 @@ def call_tool(name, args):
             if ok:
                 out = "[fallback: query]\n" + out
         return ok, out
+    if name == "hive_ingest_x":
+        url = args.get("url")
+        if not url:
+            return False, "missing required parameter: url"
+        try:
+            harv = _get_harvester_module()
+            res = harv.ingest_x_url(HIVE_DIR, url)
+            if res.get("ok"):
+                try:
+                    _get_recall_module().update_index(HIVE_DIR)
+                except Exception:
+                    pass
+                _trigger_sync_bg()
+                return True, json.dumps(res, sort_keys=True)
+            return False, str(res.get("error") or "ingest failed")
+        except Exception:
+            return run_cli(["ingest-x", url])
     if name == "hive_log":
         what = args.get("what")
         if not what:
