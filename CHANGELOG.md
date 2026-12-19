@@ -6,6 +6,71 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [4.1.0] — 2026-12-19 — `Lean by default`
+
+v4.1 is the release where the hive stops paying for itself in context. The
+default path is on-demand recall through MCP; nothing reads whole log files on
+boot any more.
+
+### Changed
+
+- **The managed boot block is now a 6-line on-demand rule**, not a mandatory
+  four-file read before every turn. It names the agent id, forbids blind boot
+  reads of `index.md`/`log.md`, points at `memory-hive recall bundle` (or MCP
+  `ask_hive`), and states the lane rule. The old block cost 15k–300k tokens at
+  startup on a mature hive; this one costs about 100.
+- **`install.sh` and `update.sh` never overwrite populated hive files.** Shared
+  content a user may have filled in (`knowledge/`, `learnings/distilled/`,
+  `index.md`, `registry/`) is left alone and the upstream copy lands beside it
+  as `<file>.upstream`. Previously `MEMORY_HIVE_SYNC=1` replaced those files
+  with blank starter templates.
+- **`update.sh` refreshes locally.** It now pulls synced hive data, updates the
+  recall index, and runs quiet maintenance, instead of re-running the public
+  installer over the install.
+- **One log policy for CLI and MCP.** `is_quiet_heartbeat()` and
+  `append_silo_log()` live in `memory_hive_recall.py`; `memory-hive log` and
+  MCP `hive_log` both delegate to them, so thresholds and skip rules can no
+  longer drift between entry points.
+- **Stop hooks share one evaluator** (`hooks/stop_common.py`) instead of two
+  near-identical copies, and nudge based on whether the log changed during the
+  session rather than once per calendar day.
+- **Writes invalidate the recall freshness marker**, so a line logged a second
+  ago is recallable a second later instead of after the 45-second TTL.
+
+### Added
+
+- **`for_agent` recall keeps shared truth reachable.** Scoping to one silo used
+  to hard-filter to that agent, hiding `knowledge/`, `learnings/distilled/`, and
+  every other harness's learnings. It now restricts only private silo files and
+  boosts the caller's own, and a scoped bundle guarantees that agent's own silo
+  appears when it matched.
+- **`idx_access_chunk` plus set-based deletes** in the index, scoped Hebbian
+  boosts, batched mtime updates, and a bounded lexical fallback.
+- **Log rotation** in every write path: past 120 dated entries a log rotates to
+  its newest 60, with the rest archived under `hive/_archive/logs/`.
+- **Serialized multi-machine sync**: a PID-checked lockfile around
+  `sync now|push|pull`, real-change detection before committing, and a 15-minute
+  timer instead of a background push per write.
+- **`--force` on `log`/`hive_log`** for the rare quiet-looking line that matters.
+- **`mh_query` (and `search`/`query`) rewritten in single-pass Python**, roughly
+  30x faster than the previous per-file shell grep loop, plus 11 CLI verbs that
+  had gone missing from the dispatcher.
+
+### Fixed
+
+- Frontmatter chunks no longer occupy recall-bundle budget slots.
+- Skill matching requires a name or multi-term hit, so generic words stop
+  matching unrelated skills.
+- Duplicate shell-function definitions in `memory-hive` (the live definition
+  now wins for `mh_add`, `_mh_promote_extract_frontmatter`, and
+  `_mh_promote_infer_target`).
+- `check-compliance.sh` is a single O(N) pass that accepts the log format the CLI
+  actually writes (`- YYYY-MM-DD — ...`), and finishes in about 0.2s instead of
+  timing out.
+- `mh_learn` collapses newlines in `--context`/title so frontmatter stays valid.
+- Hooks ship as templated files with no hard-coded home directory.
+
+
 ## [2.0.0] — 2026-07-09 — `Orchestrate · Optimize · Route`
 
 ### Added

@@ -41,40 +41,66 @@ def install_dir():
 INSTALL_DIR = install_dir()
 CLI = os.path.join(INSTALL_DIR, "memory-hive")
 
+import importlib
+
 _RECALL_MOD = None
+_RECALL_MTIME = 0.0
 _HARVESTER_MOD = None
+_HARVESTER_MTIME = 0.0
 _LAST_UPDATE_CHECK = 0.0
+
+# Log filtering, rotation, and slug sanitization live in memory_hive_recall.py (single source of truth).
 
 
 def _get_recall_module():
-    """Lazy-load memory_hive_recall in-process to avoid sh+python3 cold start."""
-    global _RECALL_MOD
+    """Lazy-load memory_hive_recall in-process and hot-reload when updated on disk."""
+    global _RECALL_MOD, _RECALL_MTIME
+    mod_path = os.path.join(INSTALL_DIR, "memory_hive_recall.py")
+    try:
+        mtime = os.path.getmtime(mod_path)
+    except OSError:
+        mtime = 0.0
     if _RECALL_MOD is not None:
+        if mtime <= _RECALL_MTIME:
+            return _RECALL_MOD
+        _RECALL_MOD = importlib.reload(_RECALL_MOD)
+        _RECALL_MTIME = mtime
         return _RECALL_MOD
     if INSTALL_DIR not in sys.path:
         sys.path.insert(0, INSTALL_DIR)
     import memory_hive_recall  # noqa: E402
 
     _RECALL_MOD = memory_hive_recall
+    _RECALL_MTIME = mtime
     return _RECALL_MOD
 
 
 def _get_harvester_module():
-    """Lazy-load memory_hive_harvester in-process."""
-    global _HARVESTER_MOD
+    """Lazy-load memory_hive_harvester in-process and hot-reload when updated on disk."""
+    global _HARVESTER_MOD, _HARVESTER_MTIME
+    mod_path = os.path.join(INSTALL_DIR, "memory_hive_harvester.py")
+    try:
+        mtime = os.path.getmtime(mod_path)
+    except OSError:
+        mtime = 0.0
     if _HARVESTER_MOD is not None:
+        if mtime <= _HARVESTER_MTIME:
+            return _HARVESTER_MOD
+        _HARVESTER_MOD = importlib.reload(_HARVESTER_MOD)
+        _HARVESTER_MTIME = mtime
         return _HARVESTER_MOD
     if INSTALL_DIR not in sys.path:
         sys.path.insert(0, INSTALL_DIR)
     import memory_hive_harvester  # noqa: E402
 
     _HARVESTER_MOD = memory_hive_harvester
+    _HARVESTER_MTIME = mtime
     return _HARVESTER_MOD
 
 
 def _trigger_sync_bg():
-    """Fire-and-forget background sync if the hive is git-backed."""
-    if os.environ.get("MEMORY_HIVE_NO_AUTO_SYNC") == "1":
+    """Optional background sync — disabled by default so launchd owns periodic git sync."""
+    if os.environ.get("MEMORY_HIVE_AUTO_SYNC") != "1":
         return
     if not os.path.isdir(os.path.join(HIVE_DIR, ".git")):
         return
@@ -92,8 +118,11 @@ def _trigger_sync_bg():
 
 
 def _sanitize_name(raw):
-    s = raw.strip().lower().replace(" ", "-")
-    return re.sub(r"[^a-z0-9-]", "", s)
+    try:
+        return _get_recall_module().sanitize_name(str(raw))
+    except Exception:
+        s = re.sub(r"[^a-z0-9-]+", "-", str(raw).strip().lower())
+        return re.sub(r"-{2,}", "-", s).strip("-")[:32]
 
 
 def run_cli(args, stdin_text=None):
@@ -129,6 +158,22 @@ TOOLS = [
                 "question": {
                     "type": "string",
                     "description": "Natural-language question, task description, or search terms.",
+                },
+                "for_agent": {
+                    "type": "string",
+                    "description": (
+                        "Optional agent silo to scope recall to (e.g. \"main\"). "
+                        "Must match a directory under hive/agents/."
+                    ),
+                },
+                "max_tokens": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": (
+                        "Optional token budget. When set, returns a token-budgeted "
+                        "hydration bundle (same output as `memory-hive recall bundle`) "
+                        "instead of the top-5 recall list."
+                    ),
                 },
             },
             "required": ["question"],
@@ -168,6 +213,10 @@ TOOLS = [
                 "agent": {
                     "type": "string",
                     "description": "Agent id (default: main).",
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "Write even if text looks like a quiet/no-op cron heartbeat.",
                 },
             },
             "required": ["what"],
@@ -265,6 +314,19 @@ def call_tool(name, args):
         q = args.get("question")
         if not q:
             return False, "missing required parameter: question"
+        for_agent = args.get("for_agent")
+        if for_agent is not None:
+            if not isinstance(for_agent, str) or not for_agent.strip():
+                return False, "invalid parameter: for_agent must be a non-empty string"
+            for_agent = for_agent.strip()
+            if not os.path.isdir(os.path.join(HIVE_DIR, "agents", for_agent)):
+                return False, ("invalid parameter: for_agent: unknown agent silo: %s"
+                               " (try: memory-hive list)" % for_agent)
+        max_tokens = args.get("max_tokens")
+        if max_tokens is not None:
+            if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+                return False, "invalid parameter: max_tokens must be a positive integer"
+            max_tokens = int(max_tokens)
         idx_path = os.path.join(HIVE_DIR, ".hivecode", "index.sqlite")
         if os.path.isfile(idx_path):
             try:
@@ -274,7 +336,11 @@ def call_tool(name, args):
                 if now - _LAST_UPDATE_CHECK > 15.0:
                     _LAST_UPDATE_CHECK = now
                     recall_mod.update_index(HIVE_DIR)
-                payload = recall_mod.query_json(HIVE_DIR, q)
+                if max_tokens is not None:
+                    bundle_payload = recall_mod.bundle_json(HIVE_DIR, q, max_tokens=max_tokens,
+                                                           for_agent=for_agent, cache=True)
+                    return True, str(bundle_payload.get("text") or "")
+                payload = recall_mod.query_json(HIVE_DIR, q, for_agent=for_agent)
                 lines = []
                 skills = payload.get("matched_skills") or []
                 if skills:
@@ -296,7 +362,13 @@ def call_tool(name, args):
                 return True, "\n".join(lines)
             except Exception:
                 pass
-        ok, out = run_cli(["recall", q])
+        if max_tokens is not None:
+            cmd = ["recall", "bundle", q, "--max-tokens", str(max_tokens), "--cache"]
+            if for_agent:
+                cmd += ["--for-agent", for_agent]
+            return run_cli(cmd)
+        ok, out = run_cli(["recall", q, "--for-agent", for_agent] if for_agent
+                          else ["recall", q])
         if not ok:
             ok, out = run_cli(["query", q])
             if ok:
@@ -323,19 +395,18 @@ def call_tool(name, args):
         what = args.get("what")
         if not what:
             return False, "missing required parameter: what"
+        force = bool(args.get("force"))
         agent = args.get("agent") or os.environ.get("MEMORY_HIVE_AGENT_ID") or "main"
-        log_path = os.path.join(HIVE_DIR, "agents", agent, "log.md")
-        if os.path.isfile(log_path):
-            try:
-                today = datetime.date.today().strftime("%Y-%m-%d")
-                line = f"- {today} — {what}"
-                with open(log_path, "a", encoding="utf-8") as f:
-                    f.write(line + "\n")
+        try:
+            ok, msg = _get_recall_module().append_silo_log(HIVE_DIR, agent, str(what), force=force)
+            if ok and not msg.startswith("skipped "):
                 _trigger_sync_bg()
-                return True, f"logged: {line}\n  -> {log_path}"
-            except Exception:
-                pass
+            return ok, msg
+        except Exception:
+            pass
         cmd = ["log", what]
+        if force:
+            cmd.append("--force")
         if args.get("agent"):
             cmd += ["--agent", args["agent"]]
         return run_cli(cmd)
@@ -471,11 +542,39 @@ def reply(msg_id, result=None, error=None):
     sys.stdout.flush()
 
 
+_SELF_PATH = os.path.abspath(__file__)
+try:
+    _SELF_MTIME = os.path.getmtime(_SELF_PATH)
+except OSError:
+    _SELF_MTIME = 0.0
+
+
+def _next_rpc_line():
+    pending = os.environ.pop("_MH_PENDING_RPC", None)
+    if pending is not None:
+        return pending
+    raw = sys.stdin.buffer.readline()
+    if not raw:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
 def main():
-    for line in sys.stdin:
-        line = line.strip()
+    while True:
+        raw_line = _next_rpc_line()
+        if raw_line is None:
+            break
+        line = raw_line.strip()
         if not line:
             continue
+        # Lossless self-exec reload when memory_hive_mcp.py itself is updated on disk
+        try:
+            cur_mtime = os.path.getmtime(_SELF_PATH)
+            if _SELF_MTIME and cur_mtime > _SELF_MTIME:
+                os.environ["_MH_PENDING_RPC"] = line
+                os.execv(sys.executable, [sys.executable, _SELF_PATH])
+        except OSError:
+            pass
         try:
             msg = json.loads(line)
         except json.JSONDecodeError:
@@ -484,6 +583,8 @@ def main():
                 "error": {"code": -32700, "message": "Parse error"},
             }) + "\n")
             sys.stdout.flush()
+            continue
+        if not isinstance(msg, dict):
             continue
         msg_id = msg.get("id")
         method = msg.get("method", "")

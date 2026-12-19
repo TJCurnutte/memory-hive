@@ -31,6 +31,12 @@ STOPWORDS = {
     "some", "than", "then", "also", "been", "being", "use", "using", "used",
     "things", "stuff", "make", "made", "need", "want", "like", "get", "see",
 }
+BOILERPLATE_HEADINGS = {
+    "what happened", "generalizable rule", "content", "facts", "preferences",
+    "lessons learned", "how to add entries", "format", "summary", "context",
+    "notes", "sources", "who", "projects", "boundaries", "themes", "quick facts",
+    "whos active", "current priorities", "recent learnings", "documentation",
+}
 
 
 def _simhash64(text: str) -> str:
@@ -259,9 +265,12 @@ def chunk_file(path: Path, *, hive_root: Path | None = None) -> list[Chunk]:
         if _is_heading(line):
             m = re.match(r"^(#{1,6})\s+(.*?)\s*#*\s*$", line.rstrip("\n"))
             level = len(m.group(1)) if m else 1
+            h_title = (m.group(2).strip() if m else stripped.lstrip("# "))
             headings = {k: v for k, v in headings.items() if k < level}
-            headings[level] = (m.group(2).strip() if m else stripped.lstrip("# "))
-            chunks.append(_emit(rel_path, "heading_section", [line], line_no, line_no, offsets, len(raw), _heading_path(headings)))
+            headings[level] = h_title
+            h_norm = re.sub(r"[^a-z0-9 ]+", "", h_title.lower()).strip()
+            if h_norm not in BOILERPLATE_HEADINGS and len(WORD_RE.findall(h_title)) >= 4:
+                chunks.append(_emit(rel_path, "heading_section", [line], line_no, line_no, offsets, len(raw), _heading_path(headings)))
             i += 1
             continue
         if line.startswith("```"):
@@ -344,6 +353,52 @@ def _db_path(hive_root: Path) -> Path:
     return hive_root / ".hivecode" / "index.sqlite"
 
 
+def _freshness_marker_age(hive_root: str | os.PathLike[str]) -> float | None:
+    """Seconds since the index was last confirmed fresh, or None if unknown.
+
+    Unknown (missing, unreadable, malformed) is treated as expired by callers.
+    """
+    try:
+        marker = _db_path(Path(hive_root)).parent / ".recall-fresh"
+        ts = float(marker.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    return time.time() - ts
+
+
+def _touch_freshness_marker(hive_root: str | os.PathLike[str]) -> None:
+    """Record the moment the index was last confirmed fresh.
+
+    The wrapper's recall fast path treats a marker younger than
+    MEMORY_HIVE_RECALL_TTL as proof of freshness and skips its find-based
+    staleness check; every successful update or build rewrites it. Best-effort:
+    a failed marker write must never fail the update itself.
+    """
+    try:
+        marker_dir = _db_path(Path(hive_root)).parent
+        marker = marker_dir / ".recall-fresh"
+        tmp = marker_dir / f".recall-fresh.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(f"{int(time.time())}\n")
+        os.replace(tmp, marker)
+    except OSError:
+        pass
+
+
+def _invalidate_freshness(hive_root: str | os.PathLike[str]) -> None:
+    """Force the next recall to reindex.
+
+    The wrapper skips its staleness check while the freshness marker is younger
+    than MEMORY_HIVE_RECALL_TTL (45s by default). Any write through the CLI or
+    MCP path drops the marker so a line learned a second ago is recallable a
+    second later, instead of after the TTL.
+    """
+    try:
+        (_db_path(Path(hive_root)).parent / ".recall-fresh").unlink()
+    except OSError:
+        pass
+
+
 def _init_db(con: sqlite3.Connection) -> str:
     con.executescript("""
     PRAGMA journal_mode=WAL;
@@ -376,6 +431,7 @@ def _init_db(con: sqlite3.Connection) -> str:
     CREATE INDEX idx_codes_code ON codes(code);
     CREATE INDEX idx_tokens_token ON tokens(token);
     CREATE INDEX idx_tokens_chunk ON tokens(chunk_id);
+    CREATE INDEX idx_access_chunk ON access_log(chunk_id);
     """)
     try:
         con.execute("CREATE VIRTUAL TABLE chunks_fts USING fts5(text, heading_path, rel_path)")
@@ -451,18 +507,19 @@ def _delete_indexed_file(con: sqlite3.Connection, rel_path: str) -> int:
     if row is None:
         return 0
     file_id = int(row[0])
-    chunk_ids = [int(r[0]) for r in con.execute("SELECT id FROM chunks WHERE file_id=?", (file_id,))]
-    for chunk_id in chunk_ids:
+    cnt_row = con.execute("SELECT COUNT(*) FROM chunks WHERE file_id=?", (file_id,)).fetchone()
+    cnt = int(cnt_row[0]) if cnt_row else 0
+    if cnt > 0:
+        sub = "SELECT id FROM chunks WHERE file_id=?"
         try:
-            con.execute("DELETE FROM chunks_fts WHERE rowid=?", (chunk_id,))
+            con.execute(f"DELETE FROM chunks_fts WHERE rowid IN ({sub})", (file_id,))
         except sqlite3.OperationalError:
             pass
-        con.execute("DELETE FROM tokens WHERE chunk_id=?", (chunk_id,))
-        con.execute("DELETE FROM sketches WHERE chunk_id=?", (chunk_id,))
-        con.execute("DELETE FROM codes WHERE chunk_id=?", (chunk_id,))
-    con.execute("DELETE FROM chunks WHERE file_id=?", (file_id,))
+        for tbl in ("tokens", "sketches", "codes", "access_log"):
+            con.execute(f"DELETE FROM {tbl} WHERE chunk_id IN ({sub})", (file_id,))
+        con.execute("DELETE FROM chunks WHERE file_id=?", (file_id,))
     con.execute("DELETE FROM files WHERE id=?", (file_id,))
-    return len(chunk_ids)
+    return cnt
 
 
 def build_index(hive_root: str | os.PathLike[str], *, force: bool = False) -> BuildResult:
@@ -488,6 +545,7 @@ def build_index(hive_root: str | os.PathLike[str], *, force: bool = False) -> Bu
         build_skill_index(root)
     except Exception:
         pass
+    _touch_freshness_marker(root)
     return BuildResult(root, db_path, files, chunks, codes)
 
 
@@ -572,8 +630,10 @@ def update_index(hive_root: str | os.PathLike[str]) -> dict[str, int | str]:
     existing = {row["rel_path"]: row for row in _indexed_file_rows(root)}
     current_paths: set[str] = set()
     changed_files: list[tuple[Path, bytes]] = []
+    touched_updates: list[tuple[int, int, str]] = []
     skipped = 0
     touched_same_content = 0
+    now_ts = int(time.time())
 
     for path in iter_markdown_files(root):
         rel_path = _rel(path, root)
@@ -590,11 +650,14 @@ def update_index(hive_root: str | os.PathLike[str]) -> dict[str, int | str]:
         if row and row["sha256"] == sha and int(row["size"]) == size:
             touched_same_content += 1
             skipped += 1
-            with _connect_existing(root) as con:
-                con.execute("UPDATE files SET mtime_ns=?, indexed_at=? WHERE rel_path=?", (mtime_ns, int(time.time()), rel_path))
-                con.commit()
+            touched_updates.append((mtime_ns, now_ts, rel_path))
             continue
         changed_files.append((path, data))
+
+    if touched_updates:
+        with _connect_existing(root) as con:
+            con.executemany("UPDATE files SET mtime_ns=?, indexed_at=? WHERE rel_path=?", touched_updates)
+            con.commit()
 
     deleted_paths = sorted(set(existing) - current_paths)
     if changed_files or deleted_paths:
@@ -609,6 +672,7 @@ def update_index(hive_root: str | os.PathLike[str]) -> dict[str, int | str]:
                 _index_markdown_file(con, root, path, used_codes=used_codes, fts5=fts5, indexed_at=now, data=data)
             con.commit()
 
+    _touch_freshness_marker(root)
     return {
         "ok": 1,
         "changed_files": len(changed_files),
@@ -685,12 +749,13 @@ def _fts_query_text(text: str) -> str:
 
 def _query_rows(hive_root: str | os.PathLike[str], text: str, *, limit: int, for_agent: str | None = None, use_fts: bool = True) -> list[sqlite3.Row]:
     terms = _query_terms(text)
-    cand_limit = max(limit * 10, 50)
+    cand_limit = max(limit * 12, 80)
     with _connect_existing(hive_root) as con:
-        status = str(con.execute("SELECT value FROM meta WHERE key='fts5'").fetchone()[0])
+        meta_row = con.execute("SELECT value FROM meta WHERE key='fts5'").fetchone()
+        status = str(meta_row[0]) if meta_row else "unavailable"
         rows: list[sqlite3.Row] = []
         if use_fts and status == "available" and terms:
-            sql = """SELECT ch.id AS chunk_id, co.code, ch.text, ch.heading_path, ch.start_line, ch.end_line, ch.start_byte, ch.end_byte, f.rel_path, f.kind, f.agent, bm25(chunks_fts) AS bm25_score
+            sql = """SELECT ch.id AS chunk_id, co.code, ch.text, ch.heading_path, ch.start_line, ch.end_line, ch.start_byte, ch.end_byte, f.rel_path, f.kind, f.agent, bm25(chunks_fts) AS bm25_score, ch.chunk_type AS chunk_type
                      FROM chunks_fts
                      JOIN chunks ch ON ch.id = chunks_fts.rowid
                      JOIN files f ON f.id=ch.file_id
@@ -698,57 +763,141 @@ def _query_rows(hive_root: str | os.PathLike[str], text: str, *, limit: int, for
                      WHERE chunks_fts MATCH ?"""
             params: list[object] = [_fts_query_text(text)]
             if for_agent:
-                sql += " AND f.agent = ?"
+                sql += " AND (f.kind != 'agent' OR f.agent IN (?, 'main'))"
                 params.append(for_agent)
             sql += " ORDER BY bm25_score ASC, f.rel_path ASC, ch.start_line ASC LIMIT ?"
             params.append(cand_limit)
             rows = con.execute(sql, params).fetchall()
-        if not rows:
-            sql = """SELECT ch.id AS chunk_id, co.code, ch.text, ch.heading_path, ch.start_line, ch.end_line, ch.start_byte, ch.end_byte, f.rel_path, f.kind, f.agent
+        if not rows and terms:
+            sql = """SELECT ch.id AS chunk_id, co.code, ch.text, ch.heading_path, ch.start_line, ch.end_line, ch.start_byte, ch.end_byte, f.rel_path, f.kind, f.agent, ch.chunk_type AS chunk_type
                      FROM chunks ch JOIN files f ON f.id=ch.file_id JOIN codes co ON co.chunk_id=ch.id"""
             params = []
             if for_agent:
-                sql += " WHERE f.agent = ?"
+                sql += " WHERE (f.kind != 'agent' OR f.agent IN (?, 'main'))"
                 params.append(for_agent)
+            sql += " ORDER BY ch.id DESC LIMIT ?"
+            params.append(cand_limit * 4)
             rows = con.execute(sql, params).fetchall()
 
-        # Hebbian access_log boost
+        # Hebbian access_log boost scoped strictly to candidate chunk_ids
         access_counts: dict[int, int] = {}
-        try:
-            for cid, cnt in con.execute("SELECT chunk_id, COUNT(*) FROM access_log GROUP BY chunk_id"):
-                access_counts[int(cid)] = int(cnt)
-        except sqlite3.OperationalError:
-            pass
+        if rows:
+            cids = [int(r["chunk_id"]) for r in rows]
+            placeholders = ",".join("?" for _ in cids)
+            try:
+                for cid, cnt in con.execute(f"SELECT chunk_id, COUNT(*) FROM access_log WHERE chunk_id IN ({placeholders}) GROUP BY chunk_id", cids):
+                    access_counts[int(cid)] = int(cnt)
+            except sqlite3.OperationalError:
+                pass
 
     ranked = []
     for row in rows:
+        # Frontmatter is metadata (date/agent/context/confidence), not memory;
+        # spending a bundle slot on it pushes real content out of the budget.
+        if "chunk_type" in row.keys() and row["chunk_type"] == "frontmatter":
+            continue
+        raw_txt = row["text"].strip()
+        if raw_txt.startswith("#"):
+            h_clean = re.sub(r"[^a-z0-9 ]+", "", raw_txt.lstrip("#").strip().lower()).strip()
+            if h_clean in BOILERPLATE_HEADINGS:
+                continue
         base = _score(row["text"], row["heading_path"], row["rel_path"], terms)
         if base <= 0:
             continue
         mult = _authority_multiplier(row["rel_path"], row["kind"])
+        agent_boost = 1.25 if (for_agent and row["agent"] == for_agent) else 1.0
         hebbian = 1.0 + 0.05 * math.log1p(access_counts.get(int(row["chunk_id"]), 0))
-        ranked.append((base * mult * hebbian, row))
+        ranked.append((base * mult * agent_boost * hebbian, row))
 
     ranked.sort(key=lambda x: (-x[0], x[1]["rel_path"], x[1]["start_line"]))
 
-    # Per-file diversity cap so one large log.md doesn't crowd out diverse memories
-    if limit <= 10:
-        out: list[sqlite3.Row] = []
-        per_file: dict[str, int] = {}
-        for _, row in ranked:
-            rp = row["rel_path"]
-            if per_file.get(rp, 0) >= 2:
-                continue
-            per_file[rp] = per_file.get(rp, 0) + 1
-            out.append(row)
-            if len(out) >= limit:
-                break
-        return out
-    return [r for _, r in ranked[:limit]]
+    # Enforce per-file diversity cap and normalized-body deduplication across both query() and bundle()
+    out: list[sqlite3.Row] = []
+    per_file: dict[str, int] = {}
+    seen_norm: set[str] = set()
+    for _, row in ranked:
+        rp = row["rel_path"]
+        if per_file.get(rp, 0) >= 2:
+            continue
+        norm_body = re.sub(r"[^a-z0-9]+", " ", re.sub(r"^#+\s*", "", row["text"].strip()).lower()).strip()
+        if len(norm_body) < 8 or norm_body in seen_norm:
+            continue
+        seen_norm.add(norm_body)
+        per_file[rp] = per_file.get(rp, 0) + 1
+        out.append(row)
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _redact(text: str) -> str:
     return SECRET_RE.sub("[REDACTED]", text)
+
+
+def sanitize_name(raw: str) -> str:
+    s = re.sub(r"[^a-z0-9-]+", "-", raw.strip().lower())
+    s = re.sub(r"-{2,}", "-", s).strip("-")
+    return s[:32]
+
+
+QUIET_HEARTBEAT_RE = re.compile(
+    r"("
+    r"\bquiet[- ](?:pass|window|exit|verification\s+tick|with-receipt\s+tick|receipt\s+tick)\b|"
+    r"\bfully\s+quiet\b|\bno\s+new\s+activity\b|\b0\s+new\s+activity\b|"
+    r"\bsteady,\s*no\s+writes\b|\b0\s+new\s+arrivals\b[^\n]*\b0\s+archived\b|"
+    r"\b0\s+replies,\s*0\s+drafts,\s*0\s+apps\b|"
+    r"\b(?:clean|sweep\s+clean|clean\s+watchdog)\s+pass\b[^\n]*\b0\s+findings\b|"
+    r"\bsweep\s+clean\s*\(0\s+findings\b|"
+    r"\bwatchdog\s+(?:clean|exit\s+0)\b[^\n]*\b(?:0\s+findings|apply\s+no-op)\b|"
+    r"\b0\s+actionable\b|\bnothing\s+new\s+to\s+sync\b"
+    r")",
+    re.IGNORECASE,
+)
+REAL_CHANGE_RE = re.compile(
+    r"\b("
+    r"merged\s+pr|opened\s+pr|created\s+pr|pr\s+#\d+\s+opened|"
+    r"deployed\s+to|archived\s+[1-9]\d*|reverted\s+commit|salvaged\s+run|"
+    r"research\s+topic\s+\d+/\d+[^\n]*executed"
+    r")\b",
+    re.IGNORECASE,
+)
+MAX_LOG_LINES = 120
+KEEP_LOG_LINES = 60
+ROTATE_MIN_BYTES = 12_288
+
+
+def is_quiet_heartbeat(text: str) -> bool:
+    return bool(QUIET_HEARTBEAT_RE.search(text)) and not bool(REAL_CHANGE_RE.search(text))
+
+
+def append_silo_log(hive_root: str | os.PathLike[str], agent: str, what: str, *, force: bool = False) -> tuple[bool, str]:
+    root = Path(hive_root).expanduser().resolve()
+    log_path = root / "agents" / agent / "log.md"
+    if not log_path.is_file():
+        return False, f"no silo log at {log_path} — create the agent first: memory-hive add {agent}"
+    if not force and is_quiet_heartbeat(what):
+        return True, f"skipped quiet heartbeat (no-op): {what}"
+    today = datetime.now().strftime("%Y-%m-%d")
+    line = f"- {today} — {what}"
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    try:
+        if log_path.stat().st_size >= ROTATE_MIN_BYTES:
+            all_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+            dated_idx = [i for i, ln in enumerate(all_lines) if re.match(r"^(?:[-*]\s+)?20\d{2}-\d{2}-\d{2}", ln)]
+            if len(dated_idx) > MAX_LOG_LINES:
+                first_d, cut = dated_idx[0], dated_idx[-KEEP_LOG_LINES]
+                tmp_path = log_path.parent / f".log.{os.getpid()}.{time.time_ns()}.tmp"
+                tmp_path.write_text("".join(all_lines[:first_d] + all_lines[cut:]), encoding="utf-8")
+                arch_dir = root / "_archive" / "logs"
+                arch_dir.mkdir(parents=True, exist_ok=True)
+                with open(arch_dir / f"{agent}-log-archive.md", "a", encoding="utf-8") as af:
+                    af.writelines(all_lines[first_d:cut])
+                os.replace(tmp_path, log_path)
+    except OSError:
+        pass
+    _invalidate_freshness(root)
+    return True, f"logged: {line}\n  -> {log_path}"
 
 
 def _backend_status(hive_root: str | os.PathLike[str], use_fts: bool = True) -> tuple[str, str]:
@@ -856,23 +1005,47 @@ def _estimated_tokens(text: str) -> int:
     return int(math.ceil(len(text) / 4))
 
 
+def _bundle_entry(r: QueryResult) -> str:
+    return f"[{r.code}] {r.citation.rel_path}:{r.citation.start_line}-{r.citation.end_line}\n{r.snippet.strip()}"
+
+
 def bundle(hive_root: str | os.PathLike[str], text: str, *, max_tokens: int = 1200, for_agent: str | None = None) -> BundleResult:
     results = query(hive_root, text, limit=20, for_agent=for_agent)
-    lines = [f"HiveCode Recall Bundle: {text}"]
+    header = f"HiveCode Recall Bundle: {text}"
     kept: list[QueryResult] = []
+
+    def render(extra: QueryResult | None = None) -> str:
+        entries = [_bundle_entry(r) for r in kept]
+        if extra is not None:
+            entries.append(_bundle_entry(extra))
+        return "\n".join([header] + entries)
+
     for r in results:
-        entry = f"\n[{r.code}] {r.citation.rel_path}:{r.citation.start_line}-{r.citation.end_line}\n{r.snippet.strip()}\n"
-        candidate = "\n".join(lines) + entry
-        if _estimated_tokens(candidate) <= max_tokens:
-            lines.append(entry.strip())
+        if _estimated_tokens(render(r)) <= max_tokens:
             kept.append(r)
         elif not kept:
-            budget_chars = max(0, max_tokens * 4 - len("\n".join(lines)) - 120)
-            clipped = entry[:budget_chars].rstrip()
-            lines.append(clipped)
-            kept.append(r)
-            break
-    out = "\n".join(lines)
+            # The first entry alone busts the budget: clip it rather than
+            # returning an empty bundle.
+            budget_chars = max(0, max_tokens * 4 - len(header) - 120)
+            out = header + "\n" + _bundle_entry(r)[:budget_chars].rstrip()
+            return BundleResult(out, _estimated_tokens(out), [r])
+
+    # Scoping to an agent promises that agent's own silo when it matches, even
+    # when curated shared truth outranks it. Trade the weakest hit for it.
+    if for_agent and not any(
+        k.citation.kind == "agent" and k.citation.agent == for_agent for k in kept
+    ):
+        own = next(
+            (r for r in results if r.citation.kind == "agent" and r.citation.agent == for_agent),
+            None,
+        )
+        if own is not None and own not in kept:
+            if _estimated_tokens(render(own)) > max_tokens and len(kept) > 1:
+                kept.pop()
+            if _estimated_tokens(render(own)) <= max_tokens:
+                kept.append(own)
+
+    out = render()
     return BundleResult(out, _estimated_tokens(out), kept)
 
 
@@ -1051,15 +1224,20 @@ def query_skills(hive_root: str | os.PathLike[str], text: str, *, limit: int = 5
         if not rows:
             rows = con.execute("SELECT name, rel_path, description, tags, text FROM skills").fetchall()
     ranked = []
+    min_terms = 2 if len(base_terms) >= 3 else 1
     for row in rows:
         name_l = row["name"].lower()
         desc_l = (row["description"] or "").lower()
         hay = f"{name_l} {desc_l} {(row['tags'] or '').lower()}"
+        matched_base = sum(1 for t in base_terms if t in hay)
+        name_hit = name_l in expanded or any(t in name_l for t in base_terms if len(t) >= 4)
+        if not name_hit and matched_base < min_terms:
+            continue
         score = sum(hay.count(t) * 4 for t in base_terms)
         score += sum(hay.count(t) * 2 for t in expanded if t not in base_terms)
         if name_l in expanded:
             score += 8
-        if score > 0:
+        if score >= 8 or (len(base_terms) == 1 and score >= 4):
             ranked.append((score, row))
     ranked.sort(key=lambda x: (-x[0], x[1]["name"]))
     return [{"name": r["name"], "rel_path": r["rel_path"], "description": r["description"], "score": float(score)} for score, r in ranked[:limit]]
@@ -1089,12 +1267,12 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--hive")
     q.add_argument("--json", action="store_true")
     q.add_argument("--limit", type=int, default=5)
-    q.add_argument("--for-agent")
+    q.add_argument("--for-agent", "--for", dest="for_agent")
     b = sub.add_parser("bundle")
     b.add_argument("query")
     b.add_argument("--hive")
     b.add_argument("--max-tokens", type=int, default=1200)
-    b.add_argument("--for-agent")
+    b.add_argument("--for-agent", "--for", dest="for_agent")
     b.add_argument("--json", action="store_true")
     b.add_argument("--cache", action="store_true")
     e = sub.add_parser("expand")
@@ -1108,8 +1286,33 @@ def main(argv: list[str] | None = None) -> int:
     sk.add_argument("--skills-root")
     sk.add_argument("--limit", type=int, default=5)
     sk.add_argument("--json", action="store_true")
+    lw = sub.add_parser("log-write")
+    lw.add_argument("what")
+    lw.add_argument("--hive")
+    lw.add_argument("--agent", default="main")
+    lw.add_argument("--force", action="store_true")
     ns = parser.parse_args(argv)
     hive = _hive_from_args(ns)
+    # Merged sync handshake (MEMORY_HIVE_RECALL_SYNC=1): the wrapper defers the
+    # pre-recall index refresh into this process instead of forking a second
+    # python just for `update`. A freshness marker (.recall-fresh, rewritten
+    # after every successful update/build) makes the refresh a no-op while it
+    # is younger than MEMORY_HIVE_RECALL_TTL. The wrapper tolerates a failed
+    # refresh and serves the existing index, so mirror that fail-open behavior.
+    if ns.cmd in ("query", "bundle", "expand") and os.environ.get("MEMORY_HIVE_RECALL_SYNC") == "1":
+        try:
+            ttl = 45.0
+            _ttl_raw = os.environ.get("MEMORY_HIVE_RECALL_TTL")
+            if _ttl_raw is not None:
+                ttl = max(0.0, float(_ttl_raw))
+        except ValueError:
+            ttl = 45.0
+        try:
+            _age = _freshness_marker_age(hive)
+            if _age is None or not (_age < ttl):
+                update_index(hive)
+        except Exception:
+            pass
     try:
         if ns.cmd == "build":
             built = build_index(hive, force=True)
@@ -1129,6 +1332,8 @@ def main(argv: list[str] | None = None) -> int:
         elif ns.cmd == "bundle":
             if ns.json:
                 print(json.dumps(bundle_json(hive, ns.query, max_tokens=ns.max_tokens, for_agent=ns.for_agent, cache=ns.cache), sort_keys=True))
+            elif ns.cache:
+                print(bundle_json(hive, ns.query, max_tokens=ns.max_tokens, for_agent=ns.for_agent, cache=True)["text"])
             else:
                 print(bundle(hive, ns.query, max_tokens=ns.max_tokens, for_agent=ns.for_agent).text)
             return 0
@@ -1146,6 +1351,13 @@ def main(argv: list[str] | None = None) -> int:
                 if not ns.query:
                     parser.error("skills query requires query text")
                 payload = {"query": ns.query, "results": query_skills(hive, ns.query, limit=ns.limit)}
+        elif ns.cmd == "log-write":
+            ok, msg = append_silo_log(hive, ns.agent, ns.what, force=ns.force)
+            if ok:
+                print(msg)
+                return 0
+            print(f"ERROR: {msg}", file=sys.stderr)
+            return 1
         else:
             parser.error("unknown command")
         print(json.dumps(payload, sort_keys=True) if getattr(ns, "json", False) else payload)

@@ -1,5 +1,5 @@
 #!/bin/sh
-# shellcheck disable=SC2269  # /Users/curnutte/.memory-hive/hive//Users/curnutte/.memory-hive self-assigns are
+# shellcheck disable=SC2269  # ${HIVE_DIR}/${INSTALL_DIR} self-assigns are
 # template placeholders rendered by install.sh.
 # Memory Hive SessionEnd hook (installed by install.sh, paths rendered).
 # Ambient workstream capture: when a Claude Code session ends, append one
@@ -12,8 +12,8 @@
 
 [ "${MEMORY_HIVE_HOOKS_DISABLE:-0}" = "1" ] && exit 0
 
-HIVE_DIR="/Users/curnutte/.memory-hive/hive"
-INSTALL_DIR="/Users/curnutte/.memory-hive"
+HIVE_DIR="${HIVE_DIR}"
+INSTALL_DIR="${INSTALL_DIR}"
 AGENT="${MEMORY_HIVE_AGENT_ID:-main}"
 
 [ -d "$HIVE_DIR" ] || exit 0

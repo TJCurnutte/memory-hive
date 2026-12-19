@@ -1,6 +1,6 @@
 ---
 name: memory-hive
-description: "Read and write Memory Hive, the local file-backed shared memory for AI agents (hive at ${HIVE_DIR}). Use at the start of substantive work to hydrate from the shared hive and your private silo; when the user mentions remember, recall, last time, a previous session, lessons, preferences, or prior decisions; at the end of any non-trivial task to log work and write back reusable learnings; and when curating shared memory as the main agent (promote, dedup, conflicts, stale)."
+description: "Read and write Memory Hive, the local file-backed shared memory for AI agents (hive at ${HIVE_DIR}). Use on demand: pull a token-budgeted recall bundle when prior work, decisions, or preferences apply; log one line after substantive changes; write a reusable learning when a lesson generalizes. Skip it for trivial Q&A and quiet no-op runs."
 ---
 
 <!-- Body assembled by install.sh from templates/guide.md — the

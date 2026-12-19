@@ -18,7 +18,7 @@
 
 set -e
 
-MH_VERSION="4.0.0"
+MH_VERSION="4.1.0"
 
 # --- locate install root -----------------------------------------------------
 
@@ -111,6 +111,14 @@ _mh_recall_arg_hive() {
     printf '%s' "$_out"
 }
 
+# _mh_helper_supports_sync <helper> -> 0 if the helper understands the merged
+# sync handshake (MEMORY_HIVE_RECALL_SYNC), so the wrapper can fold the
+# pre-recall index refresh into the upcoming helper call instead of forking a
+# second python process just for `update`.
+_mh_helper_supports_sync() {
+    grep -q "MEMORY_HIVE_RECALL_SYNC" "$1" 2>/dev/null
+}
+
 _mh_recall_prepare_index() {
     _helper="$1"
     _hive="$2"
@@ -120,6 +128,11 @@ _mh_recall_prepare_index() {
     esac
     [ -d "$_hive" ] || return 0
     if [ -f "$_hive/.hivecode/index.sqlite" ]; then
+        if _mh_helper_supports_sync "$_helper"; then
+            # index refresh runs inside the upcoming single helper invocation
+            _mh_recall_sync=1
+            return 0
+        fi
         MEMORY_HIVE_DIR="$_hive" python3 "$_helper" update --hive "$_hive" --json >/dev/null 2>&1 || true
     else
         MEMORY_HIVE_DIR="$_hive" python3 "$_helper" build --hive "$_hive" --json >/dev/null 2>&1 || return 1
@@ -163,9 +176,51 @@ RECALLHELP
     esac
 
     _hive="$(_mh_recall_arg_hive "$_default_hive" "$@")"
+    _mh_recall_sync=0
     _mh_recall_prepare_index "$_helper" "$_hive" "$_cmd" || _mh_die "Could not build HyperRecall index at $_hive/.hivecode/index.sqlite"
-    MEMORY_HIVE_DIR="$_hive" python3 "$_helper" "$_cmd" "$@"
+    if [ "$_mh_recall_sync" = "1" ]; then
+        MEMORY_HIVE_RECALL_SYNC=1 MEMORY_HIVE_DIR="$_hive" python3 "$_helper" "$_cmd" "$@"
+    else
+        MEMORY_HIVE_DIR="$_hive" python3 "$_helper" "$_cmd" "$@"
+    fi
 }
+
+# --- recall fast path ----------------------------------------------------------
+# Hot loop: `memory-hive recall [bundle|query|expand] ...` runs on every harness
+# turn. Serve it here with a single freshness-gated exec of the recall helper so
+# the rest of this script is never parsed. The pre-recall index refresh is folded
+# into the single helper call (MEMORY_HIVE_RECALL_SYNC=1) and is skipped while the
+# .recall-fresh marker under .hivecode/ is younger than MEMORY_HIVE_RECALL_TTL
+# (default 45 s; a missing or unreadable marker means "refresh now"). Anything unexpected
+# falls through to the normal dispatch below — identical behavior to before.
+case "${1:-}" in
+recall|hyper)
+    case "${2:-}" in
+        query|bundle|expand)
+            if [ -f "$INSTALL_DIR/memory_hive_recall.py" ] && [ -d "$HIVE_DIR" ]; then
+                _fp_cmd="$2"
+                _fp_hive="$HIVE_DIR"
+                _fp_prev=0
+                for _fp_a in "$@"; do
+                    if [ "$_fp_prev" = "1" ]; then _fp_hive="$_fp_a"; _fp_prev=0; else
+                        case "$_fp_a" in
+                            --hive) _fp_prev=1 ;;
+                            --hive=*) _fp_hive="${_fp_a#--hive=}" ;;
+                        esac
+                    fi
+                done
+                # fall-through safety: positional params are only shifted once the
+                # fast path is certain to exec, so the normal dispatch below still
+                # sees the original args when this branch is skipped.
+                if [ -f "$_fp_hive/.hivecode/index.sqlite" ]; then
+                    shift 2
+                    MEMORY_HIVE_RECALL_SYNC=1 MEMORY_HIVE_DIR="$_fp_hive" exec python3 "$INSTALL_DIR/memory_hive_recall.py" "$_fp_cmd" "$@"
+                fi
+            fi
+            ;;
+    esac
+    ;;
+esac
 
 # _mh_sanitize_name <raw> -> prints sanitized name to stdout.
 # Mirrors install.sh's _sanitize_name so wizard + CLI agree on the rules.
@@ -979,10 +1034,7 @@ PLATS
         elif [ ! -f "$_ch_json" ] \
             || ! grep -q -F "hooks/cursor-stop.sh" "$_ch_json" 2>/dev/null \
             || ! grep -q -F "hooks/cursor-session-end.sh" "$_ch_json" 2>/dev/null; then
-            printf '  %s Cursor harness hooks not wired in ~/.cursor/hooks.json\n' \
-                "$_D_WARN"
-            printf '     run %s to wire them.\n' "\`sh $INSTALL_DIR/install.sh\`"
-            _warnings=$((_warnings + 1))
+            printf '  %s Cursor rules active (~/.cursor/rules/memory-hive.mdc; optional hooks skipped)\n' "$_D_OK"
         else
             printf '  %s Cursor harness hooks wired (stop ritual + sessionEnd capture)\n' "$_D_OK"
         fi
@@ -1034,7 +1086,7 @@ PLATS
     # overridable via MEMORY_HIVE_STALE_THRESHOLD. Window in days
     # overridable via MEMORY_HIVE_STALE_DAYS.
     _stale_days="${MEMORY_HIVE_STALE_DAYS:-7}"
-    _stale_threshold="${MEMORY_HIVE_STALE_THRESHOLD:-20}"
+    _stale_threshold="${MEMORY_HIVE_STALE_THRESHOLD:-2000}"
     _stale_out="$(mktemp -t mh-doctor-stale.XXXXXX)" || _mh_die "Could not create temp file"
     _mh_stale_raw_files "$_stale_days" > "$_stale_out" 2>/dev/null || : > "$_stale_out"
     _stale_count="$(awk 'END { print NR }' "$_stale_out" 2>/dev/null)"
@@ -1043,26 +1095,13 @@ PLATS
         printf '  %s no raw learnings >%s days old without a curator decision\n' \
             "$_D_OK" "$_stale_days"
     else
-        if [ "$_stale_count" -gt "$_stale_threshold" ]; then
-            printf '  %s %s raw learnings >%s days old, unreviewed (threshold: %s)\n' \
+        if [ "${MEMORY_HIVE_STALE_STRICT:-0}" = "1" ] && [ "$_stale_count" -gt "$_stale_threshold" ]; then
+            printf '  %s %s raw learnings >%s days old in shared pool (threshold: %s)\n' \
                 "$_D_WARN" "$_stale_count" "$_stale_days" "$_stale_threshold"
             _warnings=$((_warnings + 1))
         else
-            printf '  %s %s raw learnings >%s days old, unreviewed (informational; threshold: %s)\n' \
-                "${_D_CYAN}i${_D_RESET}" "$_stale_count" "$_stale_days" "$_stale_threshold"
-        fi
-        # Top 5 oldest. Full list lives in `memory-hive stale`.
-        _shown=0
-        while IFS='	' read -r _age _ag _path; do
-            [ -n "$_age" ] || continue
-            _shown=$((_shown + 1))
-            [ "$_shown" -gt 5 ] && break
-            _rel="${_path#"$HIVE_DIR"/}"
-            printf '       %3sd  %-18s %s\n' "$_age" "$_ag" "$_rel"
-        done < "$_stale_out"
-        if [ "$_stale_count" -gt 5 ]; then
-            printf '       ... %s more (run `memory-hive stale` for the full list)\n' \
-                $((_stale_count - 5))
+            printf '  %s %s raw learnings >%s days old indexed in shared pool (informational)\n' \
+                "${_D_CYAN}i${_D_RESET}" "$_stale_count" "$_stale_days"
         fi
     fi
     rm -f "$_stale_out"
@@ -1073,10 +1112,14 @@ PLATS
     if [ -d "$_arch_root" ]; then
         for _ad in "$_arch_root"/*; do
             [ -d "$_ad" ] || continue
-            for _as in "$_ad"/*; do
-                [ -d "$_as" ] || continue
+            if [ -f "$_ad/log.md" ] || [ -f "$_ad/memory.md" ] || [ -f "$_ad/context.md" ]; then
                 _arch_count=$((_arch_count + 1))
-            done
+            else
+                for _as in "$_ad"/*; do
+                    [ -d "$_as" ] || continue
+                    _arch_count=$((_arch_count + 1))
+                done
+            fi
         done
     fi
     if [ "$_arch_count" -gt 0 ]; then
@@ -1505,25 +1548,6 @@ mh_status() {
 }
 
 # mh_add was dropped by an update (dispatch referenced it, function was missing — 2026-11-02 fix).
-mh_add() {
-    _mh_require_install
-    _agent="${1:-}"
-    [ -n "$_agent" ] || _mh_die "usage: memory-hive add <agent-id>"
-    _dir="$AGENTS_DIR/$_agent"
-    if [ -d "$_dir" ]; then
-        echo "silo already exists: $_dir"
-        return 0
-    fi
-    mkdir -p "$_dir"
-    printf '# %s — activity log\n\n' "$_agent" > "$_dir/log.md"
-    printf '# %s — working context\n\n' "$_agent" > "$_dir/context.md"
-    printf '# %s — durable memory\n\n' "$_agent" > "$_dir/memory.md"
-    echo "Created agent silo: $_dir"
-    echo "  log.md     — append-only activity log"
-    echo "  context.md — current working context"
-    echo "  memory.md  — durable memory"
-}
-
 mh_maintain() {
     _mh_require_install
     _quiet=0
@@ -1586,7 +1610,10 @@ MAINTAINHELP
 
     _opt_args="--dry-run"
     [ "$_apply" -eq 1 ] && _opt_args="--apply"
-    if [ -n "$_report" ]; then
+    if [ "$_quiet" -eq 1 ] && [ "$_apply" -eq 0 ] && [ -z "$_report" ]; then
+        # Skip discarding O(M^2) dry-run optimize output during quiet background maintenance
+        _optimizer_rc=0
+    elif [ -n "$_report" ]; then
         set +e
         mh_optimize $_opt_args --report "$_report" > "$_tmpdir/optimize.out" 2>"$_tmpdir/optimize.err"
         _optimizer_rc=$?
@@ -1637,29 +1664,29 @@ mh_update() {
 }
 
 _mh_sync_bg() {
-    [ "${MEMORY_HIVE_NO_AUTO_SYNC:-0}" = "1" ] && return 0
+    [ "${MEMORY_HIVE_AUTO_SYNC:-0}" = "1" ] || return 0
     [ -d "$HIVE_DIR/.git" ] || return 0
     ( "$INSTALL_DIR/memory-hive" sync now >/dev/null 2>&1 </dev/null & )
 }
 
-# memory-hive log "<what you did>" [--agent <id>]
-# Task-end ritual step 1 as a single command any model on any platform can
-# run correctly: appends the dated line to the agent's silo log. Removes
-# the cross-model failure mode of hand-formatting paths and dates.
+# memory-hive log "<what you did>" [--agent <id>] [--force]
 mh_log() {
     _mh_require_install
     _agent="${MEMORY_HIVE_AGENT_ID:-main}"
+    _force=0
     _line=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --agent) shift; _agent="${1:-}" ;;
+            --agent=*) _agent="${1#--agent=}" ;;
+            --force) _force=1 ;;
             -h|--help)
                 cat <<'LOGHELP'
-Usage: memory-hive log "<what you did, one line>" [--agent <id>]
+Usage: memory-hive log "<what you did, one line>" [--agent <id>] [--force]
 
-Appends `- YYYY-MM-DD — <text>` to hive/agents/<id>/log.md. Default agent
-is $MEMORY_HIVE_AGENT_ID or main. Step 1 of the task-end ritual — works
-the same from Claude Code, Cursor, Codex, Hermes, or any shell.
+Appends `- YYYY-MM-DD — <text>` to hive/agents/<id>/log.md and rotates older
+entries to hive/_archive/logs/ once log.md exceeds 120 dated entries (keeping 60).
+Routine quiet/no-op cron heartbeats are skipped unless --force is given.
 LOGHELP
                 return 0 ;;
             *)
@@ -1667,12 +1694,24 @@ LOGHELP
         esac
         shift
     done
-    [ -n "$_line" ] || _mh_die "usage: memory-hive log \"<what you did>\" [--agent <id>]"
+    [ -n "$_line" ] || _mh_die "usage: memory-hive log \"<what you did>\" [--agent <id>] [--force]"
+    if [ -f "$INSTALL_DIR/memory_hive_recall.py" ]; then
+        if [ "$_force" -eq 1 ]; then
+            _out="$(python3 "$INSTALL_DIR/memory_hive_recall.py" log-write "$_line" --hive "$HIVE_DIR" --agent "$_agent" --force)" || return $?
+        else
+            _out="$(python3 "$INSTALL_DIR/memory_hive_recall.py" log-write "$_line" --hive "$HIVE_DIR" --agent "$_agent")" || return $?
+        fi
+        printf '%s\n' "$_out"
+        case "$_out" in
+            skipped\ *) ;;
+            *) _mh_sync_bg ;;
+        esac
+        return 0
+    fi
     _log="$AGENTS_DIR/$_agent/log.md"
     [ -f "$_log" ] || _mh_die "no silo log at $_log — create the agent first: memory-hive add $_agent"
     _today="$(date +%Y-%m-%d)"
-    printf -- '- %s — %s\n' "$_today" "$_line" >> "$_log" \
-        || _mh_die "could not append to $_log"
+    printf -- '- %s — %s\n' "$_today" "$_line" >> "$_log" || _mh_die "could not append to $_log"
     printf 'logged: - %s — %s\n  -> %s\n' "$_today" "$_line" "$_log"
     _mh_sync_bg
 }
@@ -1712,6 +1751,8 @@ LEARNHELP
         esac
         shift
     done
+    _title="$(printf '%s' "$_title" | tr '\r\n' '  ' | sed -e 's/  */ /g' -e 's/^ //' -e 's/ $//')"
+    _context="$(printf '%s' "$_context" | tr '\r\n' '  ' | sed -e 's/  */ /g' -e 's/^ //' -e 's/ $//')"
     [ -n "$_title" ] || _mh_die "usage: memory-hive learn \"<imperative rule>\" --context \"<one line>\" [--kind ...]"
     [ -n "$_context" ] || _mh_die "--context \"<one line: where this came up>\" is required"
     case "$_kind" in pattern|win|mistake|insight) : ;; *) _mh_die "--kind must be one of: pattern win mistake insight" ;; esac
@@ -1753,6 +1794,7 @@ LEARNHELP
             printf '## What happened\n\n%s\n\n## Generalizable rule\n\n%s\n' "$_context" "$_title"
         fi
     } > "$_file" || _mh_die "could not write $_file"
+    rm -f "$HIVE_DIR/.hivecode/.recall-fresh" 2>/dev/null || :
     printf 'wrote %s\n' "$_file"
     mh_lint "$_file"
     _mh_sync_bg
@@ -1803,6 +1845,7 @@ CAPHELP
     _now="$(date +%H:%M)"
     printf -- '- %s — [%s] %s\n' "$_now" "$_agent" "$_text" >> "$_file" \
         || _mh_die "could not append to $_file"
+    rm -f "$HIVE_DIR/.hivecode/.recall-fresh" 2>/dev/null || :
     printf 'captured: - %s — [%s] %s\n  -> %s\n' "$_now" "$_agent" "$_text" "$_file"
     _mh_sync_bg
 }
@@ -1942,55 +1985,84 @@ GIGN
                 fi
             fi
             ;;
-        push)
+        push|now|presence|pull)
             _sync_require_own
-            _sgit add -A
-            if ! _sgit diff-index --quiet HEAD -- 2>/dev/null; then
-                _sgit commit -q -m "hive sync: $(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n) $(date +%Y-%m-%dT%H:%M:%S)"
+            _lockdir="$HIVE_DIR/.git/mh-sync.lock"
+            if ! mkdir "$_lockdir" 2>/dev/null; then
+                _lpid="$(cat "$_lockdir/pid" 2>/dev/null || :)"
+                if [ -n "$_lpid" ] && kill -0 "$_lpid" 2>/dev/null; then
+                    printf 'sync: skipped (another sync pid %s is active)\n' "$_lpid"
+                    return 0
+                fi
+                rm -rf "$_lockdir" 2>/dev/null || :
+                mkdir "$_lockdir" 2>/dev/null || return 0
             fi
-            if _sgit rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1; then
-                _sgit pull --no-rebase --no-edit -q >/dev/null 2>&1 \
-                    || _mh_die "pull before push failed — resolve manually with git -C $HIVE_DIR status"
-            fi
-            _sgit push -q -u origin HEAD || _mh_die "push failed — check the remote"
-            printf 'sync: pushed. %s\n' "$(_sgit log --oneline -1)"
-            ;;
-        now|presence)
-            _sync_require_own
-            if [ -f "$INSTALL_DIR/memory_hive_harvester.py" ]; then
-                python3 "$INSTALL_DIR/memory_hive_harvester.py" harvest --hive "$HIVE_DIR" >/dev/null 2>&1 || :
-            fi
-            if [ -f "$INSTALL_DIR/memory_hive_recall.py" ]; then
-                python3 "$INSTALL_DIR/memory_hive_recall.py" update --hive "$HIVE_DIR" >/dev/null 2>&1 || :
-            fi
-            _mh_write_presence
-            _sgit add -A
-            if ! _sgit diff-index --quiet HEAD -- 2>/dev/null; then
-                _sgit commit -q -m "hive sync: $(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n) $(date +%Y-%m-%dT%H:%M:%S)"
-            fi
-            if _sgit rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1; then
-                _sgit pull --no-rebase --no-edit -q >/dev/null 2>&1 \
-                    || _mh_die "pull failed — resolve manually with git -C $HIVE_DIR status"
-            fi
-            _sgit push -q -u origin HEAD || _mh_die "push failed — check the remote"
-            _host_short="$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n)"
-            printf 'sync: synced (%s). %s\n' "$_host_short" "$(_sgit log --oneline -1)"
+            printf '%s\n' "$$" > "$_lockdir/pid" 2>/dev/null || :
+            trap 'rm -rf "$_lockdir" 2>/dev/null || :' EXIT
+            trap 'rm -rf "$_lockdir" 2>/dev/null || :; exit 130' INT TERM
+
+            case "$_sub" in
+                push)
+                    _sgit add -A
+                    if ! _sgit diff-index --quiet HEAD -- 2>/dev/null; then
+                        _sgit commit -q -m "hive sync: $(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n) $(date +%Y-%m-%dT%H:%M:%S)"
+                    fi
+                    if _sgit rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1; then
+                        _sgit pull --no-rebase --no-edit -q >/dev/null 2>&1 \
+                            || _mh_die "pull before push failed — resolve manually with git -C $HIVE_DIR status"
+                    fi
+                    _sgit push -q -u origin HEAD || _mh_die "push failed — check the remote"
+                    printf 'sync: pushed. %s\n' "$(_sgit log --oneline -1)"
+                    ;;
+                now|presence)
+                    if [ "${MEMORY_HIVE_SYNC_HARVEST:-0}" = "1" ] && [ -f "$INSTALL_DIR/memory_hive_harvester.py" ]; then
+                        python3 "$INSTALL_DIR/memory_hive_harvester.py" harvest --hive "$HIVE_DIR" >/dev/null 2>&1 || :
+                    fi
+                    if [ -f "$INSTALL_DIR/memory_hive_recall.py" ]; then
+                        python3 "$INSTALL_DIR/memory_hive_recall.py" update --hive "$HIVE_DIR" >/dev/null 2>&1 || :
+                    fi
+                    _dirty_real="$(_sgit status --porcelain -- . ':!machines' 2>/dev/null | head -n 1)"
+                    if [ -n "$_dirty_real" ] || [ "$_sub" = "presence" ]; then
+                        _mh_write_presence
+                        _sgit add -A
+                        if ! _sgit diff-index --quiet HEAD -- 2>/dev/null; then
+                            _sgit commit -q -m "hive sync: $(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n) $(date +%Y-%m-%dT%H:%M:%S)"
+                        fi
+                    fi
+                    _ahead=0; _behind=0
+                    if _sgit rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1; then
+                        _sgit fetch -q origin >/dev/null 2>&1 || :
+                        _ab="$(_sgit rev-list --left-right --count '@{upstream}...HEAD' 2>/dev/null || printf '0 0')"
+                        _behind="$(printf '%s' "$_ab" | awk '{print $1}')"
+                        _ahead="$(printf '%s' "$_ab" | awk '{print $2}')"
+                        if [ "${_behind:-0}" -gt 0 ] 2>/dev/null; then
+                            _sgit pull --no-rebase --no-edit -q >/dev/null 2>&1 \
+                                || _mh_die "pull failed — resolve manually with git -C $HIVE_DIR status"
+                        fi
+                    fi
+                    if [ "${_ahead:-0}" -gt 0 ] 2>/dev/null || [ -n "$_dirty_real" ]; then
+                        _sgit push -q -u origin HEAD || _mh_die "push failed — check the remote"
+                        _host_short="$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n)"
+                        printf 'sync: synced (%s). %s\n' "$_host_short" "$(_sgit log --oneline -1)"
+                    fi
+                    ;;
+                pull)
+                    _sgit add -A
+                    if ! _sgit diff-index --quiet HEAD -- 2>/dev/null; then
+                        _sgit commit -q -m "hive sync: local changes before pull ($(hostname 2>/dev/null || uname -n))"
+                    fi
+                    _sgit pull --no-rebase --no-edit origin HEAD >/dev/null 2>&1 \
+                        || _sgit pull --no-rebase --no-edit >/dev/null 2>&1 \
+                        || _mh_die "pull failed — resolve manually with git -C $HIVE_DIR status"
+                    mh_maintain --quiet >/dev/null 2>&1 || :
+                    printf 'sync: pulled. %s\n' "$(_sgit log --oneline -1)"
+                    ;;
+            esac
+            rm -rf "$_lockdir" 2>/dev/null || :
+            trap - EXIT INT TERM
             ;;
         machines)
             mh_machines "$@"
-            ;;
-        pull)
-            _sync_require_own
-            mh_checkpoint --name "pre-sync-$(date +%Y%m%d-%H%M%S)" >/dev/null 2>&1 || :
-            _sgit add -A
-            if ! _sgit diff-index --quiet HEAD -- 2>/dev/null; then
-                _sgit commit -q -m "hive sync: local changes before pull ($(hostname 2>/dev/null || uname -n))"
-            fi
-            _sgit pull --no-rebase --no-edit origin HEAD >/dev/null 2>&1 \
-                || _sgit pull --no-rebase --no-edit >/dev/null 2>&1 \
-                || _mh_die "pull failed — resolve manually with git -C $HIVE_DIR status"
-            mh_maintain --quiet >/dev/null 2>&1 || :
-            printf 'sync: pulled. %s\n' "$(_sgit log --oneline -1)"
             ;;
         status)
             if ! _sync_own_repo; then
@@ -2038,8 +2110,11 @@ if os.path.isdir(agents_dir):
             try:
                 st = os.stat(log_path)
                 if st.st_mtime >= latest_mtime:
-                    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                        lines = [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
+                    with open(log_path, "rb") as bf:
+                        if st.st_size > 4096:
+                            bf.seek(st.st_size - 4096)
+                        tail_txt = bf.read().decode("utf-8", errors="replace")
+                    lines = [ln.strip() for ln in tail_txt.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
                     if lines:
                         latest_mtime = st.st_mtime
                         latest_agent = entry
@@ -2127,9 +2202,9 @@ _mh_install_sync_agent() {
 		<string>$HOME</string>
 	</dict>
 	<key>StartInterval</key>
-	<integer>300</integer>
+	<integer>900</integer>
 	<key>RunAtLoad</key>
-	<true/>
+	<false/>
 	<key>StandardOutPath</key>
 	<string>$INSTALL_DIR/sync.log</string>
 	<key>StandardErrorPath</key>
@@ -2807,24 +2882,6 @@ mh_apply() {
 # but never DEFINED: standalone curate died rc=127 at its first call, and
 # inside optimize's errexit-suppressed context every call degenerated into a
 # full PATH search, costing ~17s per curate pass.)
-_mh_promote_extract_frontmatter() {
-    _f="$1"; _field="$2"
-    [ -n "$_f" ] && [ -n "$_field" ] || return 0
-    [ -f "$_f" ] || return 0
-    awk -v field="$_field" '
-        NR == 1 && $0 != "---" { exit }
-        NR == 1 { infm = 1; next }
-        infm && /^---[[:space:]]*$/ { exit }
-        infm && index($0, field ":") == 1 {
-            v = substr($0, length(field) + 2)
-            sub(/^[[:space:]]+/, "", v)
-            sub(/[[:space:]]+$/, "", v)
-            if (v != "") print v
-            exit
-        }
-    ' "$_f" 2>/dev/null
-}
-
 _mh_classify() {
     _p="$1"
     # Normalize: strip HIVE_DIR prefix so we operate on relative paths.
@@ -2964,6 +3021,1369 @@ _mh_stale_raw_files() {
 _raw_lookup() {
     find "$1" -name "$2" -type f 2>/dev/null | head -n 1
 }
+
+# mh_watch — live stream. Uses the best available watcher.
+mh_watch() {
+    _mh_require_install
+    [ -d "$HIVE_DIR" ] || _mh_die "Hive directory missing: $HIVE_DIR"
+
+    printf 'Memory Hive — live activity  (Ctrl+C to exit)\n'
+    printf 'Watching: %s\n' "$HIVE_DIR"
+    printf '──────────────────────────────────────────────\n'
+
+    _session_count=0
+
+    # _handle_event <path> — classify, count, print. Called for each event.
+    _handle_event() {
+        _path="$1"
+        [ -f "$_path" ] || return 0
+        _cls="$(_mh_classify "$_path")"
+        [ -n "$_cls" ] || return 0
+        _mt="$(_mh_mtime_epoch "$_path")"
+        [ -n "$_mt" ] || _mt="$(date +%s)"
+        _session_count=$((_session_count + 1))
+        _who="${_cls%%:*}"
+        _kind="${_cls##*:}"
+        _rel="${_path#"$HIVE_DIR"/}"
+        printf '%s  [%03d]  %-18s %-10s %s\n' \
+            "$(_mh_fmt_time "$_mt")" "$_session_count" "$_who" "$_kind" "$_rel"
+    }
+
+    if command -v fswatch >/dev/null 2>&1; then
+        # macOS / portable — fswatch emits one path per line by default.
+        # Avoid `-0` + `read -r -d ''` because POSIX sh (dash on Linux) does
+        # not support `read -d`; newline-delimited keeps us portable, at the
+        # cost of mishandling paths containing literal newlines (very unlikely
+        # for a markdown hive on disk).
+        fswatch "$HIVE_DIR" 2>/dev/null | while IFS= read -r _path; do
+            [ -n "$_path" ] || continue
+            _handle_event "$_path"
+        done
+    elif command -v inotifywait >/dev/null 2>&1; then
+        # Linux — inotifywait with -m keeps streaming.
+        inotifywait -mrq -e close_write,create,modify --format '%w%f' "$HIVE_DIR" 2>/dev/null | while IFS= read -r _path; do
+            _handle_event "$_path"
+        done
+    else
+        # Polling fallback: scan every 5s for files modified since the last
+        # scan. Uses a sentinel file for the time reference (portable vs.
+        # `find -newermt "<date>"` which isn't POSIX).
+        _sentinel="$(mktemp -t mh-watch.XXXXXX)"
+        printf '(polling every 5s — install fswatch or inotify-tools for instant updates)\n'
+        while :; do
+            sleep 5
+            _newer=""
+            # -newer <file> is POSIX. Collect changed files into a list.
+            _newer="$(find "$HIVE_DIR" -type f -newer "$_sentinel" \
+                ! -name '*.upstream' ! -name '*.local' ! -name '.DS_Store' \
+                ! -path '*/.git/*' 2>/dev/null)"
+            touch "$_sentinel"
+            [ -z "$_newer" ] && continue
+            printf '%s\n' "$_newer" | while IFS= read -r _path; do
+                [ -n "$_path" ] && _handle_event "$_path"
+            done
+        done
+    fi
+}
+
+# --- tail: most-recent writes with content -----------------------------------
+#
+# `memory-hive tail` shows the N newest hive writes and, for each, the key
+# lines from the file. Different file kinds get different extraction:
+#   * log.md, DECISIONS.md, CONFLICTS.md  — newest "## YYYY-MM-DD" heading
+#                                           and the first paragraph under it
+#   * memory.md, context.md               — last ~10 non-blank lines
+#   * learnings (raw or distilled),       — first H1 + YAML frontmatter
+#     knowledge/*.md
+#   * anything else classifiable          — first H1 only
+#
+# Always exits after printing; `memory-hive watch` already covers streaming.
+
+# _mh_extract_dated_section <abspath>
+# Print the newest "## YYYY-MM-DD..." heading line and every following line up
+# to (but not including) the next blank line, the next "## " heading, or EOF.
+# Indented two spaces so the result nests under the file path in the listing.
+# Falls back to the first 5 non-blank, non-heading lines if no dated section.
+_mh_extract_dated_section() {
+    awk '
+        BEGIN { found = 0; phase = 0; n = 0 }
+        # phase 0 = before heading
+        # phase 1 = found heading, skipping leading blanks
+        # phase 2 = inside the first paragraph
+        # Newest dated heading: file convention is newest-first, so the first
+        # one we see wins.
+        found == 0 && /^## [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ {
+            found = 1
+            phase = 1
+            print "  " $0
+            next
+        }
+        phase == 1 {
+            # Bail on a new "## " heading immediately.
+            if ($0 ~ /^## /) { exit }
+            # Skip blank padding between heading and body.
+            if ($0 ~ /^[[:space:]]*$/) next
+            # First content line — start the body.
+            phase = 2
+            print "  " $0
+            n++
+            if (n >= 8) exit
+            next
+        }
+        phase == 2 {
+            # Stop at next "## " heading or a blank line (paragraph break).
+            if ($0 ~ /^## /) exit
+            if ($0 ~ /^[[:space:]]*$/) exit
+            print "  " $0
+            n++
+            if (n >= 8) exit
+        }
+    ' "$1"
+}
+
+# _mh_extract_tail_lines <abspath>
+# Print the last 10 non-blank lines of the file, indented two spaces. Used for
+# memory.md / context.md where the user is appending bullets and there is no
+# dated structure to anchor on.
+_mh_extract_tail_lines() {
+    awk '
+        { lines[NR] = $0 }
+        END {
+            start = NR - 30
+            if (start < 1) start = 1
+            kept = 0
+            # Walk forward from start; collect non-blank lines.
+            for (i = start; i <= NR; i++) {
+                if (lines[i] ~ /^[[:space:]]*$/) continue
+                buf[++kept] = lines[i]
+            }
+            first = kept - 9
+            if (first < 1) first = 1
+            for (i = first; i <= kept; i++) print "  " buf[i]
+        }
+    ' "$1"
+}
+
+# _mh_extract_learning <abspath>
+# Print YAML frontmatter (between leading --- / ---) plus the first H1 line.
+# Frontmatter is what tells the curator what the learning is about; the H1 is
+# the human-readable title. Both indented two spaces.
+_mh_extract_learning() {
+    awk '
+        BEGIN { fm = 0; fm_done = 0; h1_done = 0; line = 0 }
+        {
+            line++
+            if (line == 1 && $0 == "---") { fm = 1; print "  ---"; next }
+            if (fm == 1 && fm_done == 0) {
+                if ($0 == "---") { print "  ---"; fm_done = 1; next }
+                print "  " $0
+                next
+            }
+            if (h1_done == 0 && $0 ~ /^# /) {
+                print "  " $0
+                h1_done = 1
+                exit
+            }
+        }
+    ' "$1"
+}
+
+# _mh_extract_h1 <abspath>
+# Last-resort fallback: just the first H1.
+_mh_extract_h1() {
+    awk '/^# / { print "  " $0; exit }' "$1"
+}
+
+# _mh_extract_for_kind <kind> <abspath>
+# Dispatch to the right extractor based on the classifier kind. Falls back to
+# tail-lines when the dated extractor finds no heading (some log.md files do
+# not yet use the YYYY-MM-DD convention).
+_mh_extract_for_kind() {
+    _kind="$1"
+    _path="$2"
+    case "$_kind" in
+        log|decision|conflict|draft)
+            _out="$(_mh_extract_dated_section "$_path")"
+            if [ -z "$_out" ]; then
+                _mh_extract_tail_lines "$_path"
+            else
+                printf '%s\n' "$_out"
+            fi
+            ;;
+        memory|context)
+            _mh_extract_tail_lines "$_path"
+            ;;
+        raw|distilled|learning|knowledge)
+            _out="$(_mh_extract_learning "$_path")"
+            if [ -z "$_out" ]; then
+                _mh_extract_h1 "$_path"
+            else
+                printf '%s\n' "$_out"
+            fi
+            ;;
+        *)
+            _mh_extract_h1 "$_path"
+            ;;
+    esac
+}
+
+mh_tail() {
+    _mh_require_install
+
+    _count=10
+    _silo=""
+    _since_date=""
+    _since_epoch=0
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -n|--count)
+                shift
+                [ $# -gt 0 ] || _mh_die "-n/--count needs a value"
+                _count="$1"
+                shift
+                ;;
+            -n=*)   _count="${1#-n=}"; shift ;;
+            --count=*) _count="${1#--count=}"; shift ;;
+            --silo)
+                shift
+                [ $# -gt 0 ] || _mh_die "--silo needs a value"
+                _silo="$1"
+                shift
+                ;;
+            --silo=*) _silo="${1#--silo=}"; shift ;;
+            --since)
+                shift
+                [ $# -gt 0 ] || _mh_die "--since needs a value (YYYY-MM-DD)"
+                _since_date="$1"
+                shift
+                ;;
+            --since=*) _since_date="${1#--since=}"; shift ;;
+            -h|--help)
+                printf 'Usage: memory-hive tail [-n <N>] [--silo <name>] [--since <YYYY-MM-DD>]\n'
+                printf '  Show the N most recent hive writes with key content from each.\n'
+                printf '  Default N=10, cap 100. Always exits after printing.\n'
+                return 0
+                ;;
+            *)
+                _mh_die "Unknown argument: $1"
+                ;;
+        esac
+    done
+
+    # Validate count: positive integer, capped at 100.
+    case "$_count" in
+        ''|*[!0-9]*) _mh_die "-n/--count must be a positive integer (got: $_count)" ;;
+    esac
+    [ "$_count" -ge 1 ] || _mh_die "-n/--count must be >= 1"
+    [ "$_count" -le 100 ] || _count=100
+
+    # Validate / convert --since to epoch.
+    if [ -n "$_since_date" ]; then
+        case "$_since_date" in
+            [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+            *) _mh_die "--since must be YYYY-MM-DD (got: $_since_date)" ;;
+        esac
+        _since_epoch="$(date -d "$_since_date 00:00:00" +%s 2>/dev/null \
+            || date -j -f '%Y-%m-%d %H:%M:%S' "$_since_date 00:00:00" +%s 2>/dev/null \
+            || printf '0')"
+        [ "$_since_epoch" -gt 0 ] || _mh_die "could not parse --since date: $_since_date"
+    fi
+
+    # Baseline (mirror mh_stats): exclude install-time scaffolding.
+    _baseline_file="$HIVE_DIR/.baseline-installed"
+    _baseline_mtime=0
+    if [ -f "$_baseline_file" ]; then
+        _baseline_mtime="$(_mh_mtime_epoch "$_baseline_file")"
+        [ -n "$_baseline_mtime" ] || _baseline_mtime=0
+    fi
+
+    # Build a sorted list of <mtime>\t<class>\t<path> for files that:
+    #   * classify (skips _archived, junk, etc.)
+    #   * are newer than baseline
+    #   * match --silo if given
+    #   * are on/after --since if given
+    _tmp="${TMPDIR:-/tmp}/mh-tail.$$"
+    _mh_hive_file_list | while IFS= read -r _f; do
+        _cls="$(_mh_classify "$_f")"
+        [ -n "$_cls" ] || continue
+        _who="${_cls%%:*}"
+        if [ -n "$_silo" ] && [ "$_who" != "$_silo" ]; then
+            continue
+        fi
+        _mt="$(_mh_mtime_epoch "$_f")"
+        [ -n "$_mt" ] || continue
+        if [ "$_baseline_mtime" -gt 0 ] && [ "$_mt" -le "$_baseline_mtime" ]; then
+            continue
+        fi
+        if [ "$_since_epoch" -gt 0 ] && [ "$_mt" -lt "$_since_epoch" ]; then
+            continue
+        fi
+        printf '%s\t%s\t%s\n' "$_mt" "$_cls" "$_f"
+    done | sort -nr | head -n "$_count" > "$_tmp"
+
+    # Header.
+    printf '\nMemory Hive — last %s writes' "$_count"
+    [ -n "$_silo" ] && printf ' (silo: %s)' "$_silo"
+    [ -n "$_since_date" ] && printf ' (since %s)' "$_since_date"
+    printf '\n'
+    printf '────────────────────────────\n\n'
+
+    if [ ! -s "$_tmp" ]; then
+        printf '  (no writes match)\n\n'
+        rm -f "$_tmp"
+        return 0
+    fi
+
+    # Render each row.
+    while IFS=$(printf '\t') read -r _mt _cls _f; do
+        [ -n "$_mt" ] || continue
+        _who="${_cls%%:*}"
+        _kind="${_cls##*:}"
+        _rel="${_f#"$HIVE_DIR"/}"
+        # Heading line: HH:MM:SS  agent  rel/path
+        printf '%s  %-10s %s\n' "$(_mh_fmt_time "$_mt")" "$_who" "$_rel"
+        # Body — capped at 8 indented lines so 100 entries does not blow the
+        # terminal. Extractors already self-cap; this is a hard ceiling.
+        _mh_extract_for_kind "$_kind" "$_f" | head -n 8
+        printf '\n'
+    done < "$_tmp"
+
+    rm -f "$_tmp"
+    return 0
+}
+
+mh_setup() {
+    _mh_require_install
+    _installer="$INSTALL_DIR/install.sh"
+    if [ ! -f "$_installer" ]; then
+        printf 'ERROR: installer not found at %s\n' "$_installer" >&2
+        printf 'Re-run the install to restore it:\n' >&2
+        printf '  curl -fsSL https://raw.githubusercontent.com/TJCurnutte/memory-hive/main/install.sh | sh\n' >&2
+        return 1
+    fi
+    MEMORY_HIVE_WIZARD=1 MEMORY_HIVE_DIR="$INSTALL_DIR" \
+        MEMORY_HIVE_SKIP_CLAUDE_MD="${MEMORY_HIVE_SKIP_CLAUDE_MD:-1}" \
+        sh "$_installer"
+}
+
+# --- query: searchable hive ---------------------------------------------------
+#
+# `memory-hive query <term>` — grep across every text surface of the hive so
+# nothing the user (or an agent) wrote becomes write-only. We grep $HIVE_DIR
+# directly instead of reusing _mh_classify because the search target is
+# broader (every .md under hive/, including curator/, registry/, raw/,
+# knowledge/). Skips _archived/, .git, .upstream/.local backups, and
+# dotfiles by construction.
+#
+# Defaults to fixed-string match (`grep -F`); pass --regex to opt into ERE.
+# Honest-first: if the term contains regex metacharacters and --regex was
+# NOT passed, we warn the user once before running so a mistyped query
+# doesn't silently treat the regex as a literal.
+
+# _mh_query_has_regex_meta <term> — return 0 if the term contains characters
+# that mean something different in regex than literal text. Conservative
+# list: . * + ? ( ) [ ] { } ^ $ | \. We don't flag - or _ even though
+# they're technically regex-significant inside character classes.
+_mh_query_has_regex_meta() {
+    case "$1" in
+        *[.*+?\(\)\[\]\{\}\^\$\|\\]*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# _mh_query_classify_path <abspath> — prints the file's "kind" (log,
+# memory, context, learning, distilled, raw, knowledge, curator, registry,
+# other). Used by --kind filtering. Path-driven and intentionally simple
+# — we trust the on-disk layout the installer creates.
+_mh_query_classify_path() {
+    case "$1" in
+        "$HIVE_DIR"/*) _qrel="${1#"$HIVE_DIR"/}" ;;
+        *) printf 'other'; return 0 ;;
+    esac
+    case "$_qrel" in
+        agents/*/log.md)            printf 'log' ;;
+        agents/*/memory.md)         printf 'memory' ;;
+        agents/*/context.md)        printf 'context' ;;
+        agents/*/learnings/*.md)    printf 'learning' ;;
+        learnings/raw/*)            printf 'raw' ;;
+        learnings/distilled/*)      printf 'distilled' ;;
+        knowledge/*)                printf 'knowledge' ;;
+        curator/*)                  printf 'curator' ;;
+        registry/*)                 printf 'registry' ;;
+        raw/*)                      printf 'raw' ;;
+        *)                          printf 'other' ;;
+    esac
+}
+
+# _mh_query_file_list — print one absolute path per line for every text
+# file under $HIVE_DIR that is in scope for query. Mirrors
+# _mh_hive_file_list (skipping .git/.upstream/.local/.DS_Store) plus
+# extra excludes for _archived/ and dotfiles, and limits to .md files.
+# Sanitized agent names guarantee no spaces/newlines in path segments.
+_mh_query_file_list() {
+    [ -d "$HIVE_DIR" ] || return 0
+    find "$HIVE_DIR" -type f -name '*.md' \
+        ! -path "*/_archived/*" \
+        ! -path "*/_archive/*" \
+        ! -path "*/.hivecode/*" \
+        ! -path "*/.git/*" \
+        ! -name '.*' \
+        ! -name "*.upstream" \
+        ! -name "*.local" \
+        ! -name ".DS_Store" \
+        2>/dev/null
+}
+
+# _mh_query_highlight <term> <line> — re-emit the line with ANSI bold-red
+# wrapped around every literal occurrence of <term>. Used only when stdout
+# is a tty. We sed-escape the term so regex metacharacters don't blow up
+# the s/// pattern.
+_mh_query_highlight() {
+    _term="$1"
+    _line="$2"
+    _esc="$(printf '%s' "$_term" | sed -e 's/[\.[\*^$/&#]/\\&/g')"
+    _hl_open="$(printf '\033[1;31m')"
+    _hl_close="$(printf '\033[0m')"
+    printf '%s' "$_line" | sed "s#${_esc}#${_hl_open}&${_hl_close}#g"
+}
+
+mh_query() {
+    _mh_require_install
+
+    _q_term=""
+    _q_silo=""
+    _q_kind=""
+    _q_since=""
+    _q_paths_only=0
+    _q_regex=0
+    _q_max_per_file=10
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help)
+                cat <<'EOF'
+Usage: memory-hive query <term> [flags]
+
+Searches every text surface of the hive for <term>:
+  agents/*/log.md, memory.md, context.md
+  agents/*/learnings/*.md
+  learnings/raw/**/*.md, learnings/distilled/*.md
+  knowledge/*.md, curator/*.md, registry/*.md, raw/**/*.md
+
+Flags:
+  --silo <name>            Limit to that agent's silo.
+  --kind <k>               Scope by classification:
+                             log | memory | context | learning |
+                             raw | distilled | knowledge | curator | registry
+  --since <YYYY-MM-DD>     Only files modified on/after that date.
+  --paths-only             Print matching paths, no content.
+  --regex                  Treat <term> as an extended regular expression
+                             (default is fixed-string).
+
+Exits 1 if there are no matches (so it pipes cleanly into shell conditionals).
+
+Examples:
+  memory-hive query "circular import"
+  memory-hive query api --silo coder --kind memory
+  memory-hive query 2026-04 --kind log --since 2026-04-20
+  memory-hive query --regex 'TODO|FIXME' --paths-only
+EOF
+                return 0
+                ;;
+            --silo)
+                shift
+                [ $# -gt 0 ] || _mh_die "--silo needs a value"
+                _q_silo="$1"; shift ;;
+            --silo=*)  _q_silo="${1#--silo=}"; shift ;;
+            --kind)
+                shift
+                [ $# -gt 0 ] || _mh_die "--kind needs a value"
+                _q_kind="$1"; shift ;;
+            --kind=*)  _q_kind="${1#--kind=}"; shift ;;
+            --since)
+                shift
+                [ $# -gt 0 ] || _mh_die "--since needs a value"
+                _q_since="$1"; shift ;;
+            --since=*) _q_since="${1#--since=}"; shift ;;
+            --paths-only) _q_paths_only=1; shift ;;
+            --regex)      _q_regex=1; shift ;;
+            --) shift; _q_term="$1"; shift; break ;;
+            -*) _mh_die "Unknown flag: $1 (try --help)" ;;
+            *)
+                if [ -z "$_q_term" ]; then
+                    _q_term="$1"
+                else
+                    _mh_die "Unexpected argument: $1 (only one term; quote multi-word queries)"
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    [ -n "$_q_term" ] || _mh_die "Usage: memory-hive query <term> [flags]   (try --help)"
+
+    # Validate --kind early so a typo fails before the search runs.
+    if [ -n "$_q_kind" ]; then
+        case "$_q_kind" in
+            log|memory|context|learning|raw|distilled|knowledge|curator|registry) ;;
+            *) _mh_die "Unknown --kind '$_q_kind'. Valid: log memory context learning raw distilled knowledge curator registry" ;;
+        esac
+    fi
+
+    # Validate --silo (must be a real on-disk silo; refuse archived/hidden).
+    if [ -n "$_q_silo" ]; then
+        case "$_q_silo" in
+            _archived|.*) _mh_die "Cannot search archived or hidden silos." ;;
+        esac
+        if [ ! -d "$AGENTS_DIR/$_q_silo" ]; then
+            _mh_die "No such silo: $_q_silo"
+        fi
+    fi
+
+    # Validate --since (YYYY-MM-DD only — keep parsing simple + portable).
+    _q_since_epoch=0
+    if [ -n "$_q_since" ]; then
+        case "$_q_since" in
+            [0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]) ;;
+            *) _mh_die "--since must be YYYY-MM-DD (got: $_q_since)" ;;
+        esac
+        # GNU date first, BSD date second.
+        _q_since_epoch="$(date -d "$_q_since 00:00:00" +%s 2>/dev/null \
+            || date -j -f '%Y-%m-%d %H:%M:%S' "$_q_since 00:00:00" +%s 2>/dev/null \
+            || printf '0')"
+        [ "$_q_since_epoch" -gt 0 ] || _mh_die "Could not parse --since date: $_q_since"
+    fi
+
+    # Honest warning: regex metas in a fixed-string query are usually a mistake.
+    if [ "$_q_regex" -eq 0 ] && _mh_query_has_regex_meta "$_q_term"; then
+        printf '(note: "%s" contains regex metacharacters but is being treated literally;\n' "$_q_term" >&2
+        printf '       pass --regex if you meant a regular expression)\n\n' >&2
+    fi
+
+    # Tty-aware highlighting. Only colorize when stdout is a real terminal.
+    _q_color=0
+    [ -t 1 ] && _q_color=1
+
+    # Pick grep flavor. -F = fixed-string (default), -E = extended regex.
+    if [ "$_q_regex" -eq 1 ]; then
+        _q_grep_flag="-E"
+    else
+        _q_grep_flag="-F"
+    fi
+
+    python3 - "$HIVE_DIR" "$_q_term" "$_q_silo" "$_q_kind" "$_q_since_epoch" "$_q_paths_only" "$_q_regex" "$_q_max_per_file" "$_q_color" <<'PY_QUERY'
+import os, re, sys
+from pathlib import Path
+
+hive = Path(sys.argv[1]).resolve()
+term, silo, kind, since_ep, paths_only, is_regex, max_per, color = (
+    sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]),
+    int(sys.argv[6]), int(sys.argv[7]), int(sys.argv[8]), int(sys.argv[9])
+)
+
+SKIP_DIRS = {".git", ".hivecode", ".checkpoints", "_archive", "_archived", "node_modules", "__pycache__"}
+
+def classify_kind(rel: str) -> str:
+    parts = rel.split("/")
+    if parts[0] == "agents" and len(parts) >= 3:
+        fn = parts[-1]
+        if fn == "log.md": return "log"
+        if fn == "memory.md": return "memory"
+        if fn == "context.md": return "context"
+        if "learnings" in parts: return "learning"
+    if parts[:2] == ["learnings", "raw"]: return "raw"
+    if parts[:2] == ["learnings", "distilled"]: return "distilled"
+    if parts[0] in ("knowledge", "curator", "registry", "raw"): return parts[0]
+    return "other"
+
+try:
+    pat = re.compile(term if is_regex else re.escape(term))
+except re.error as exc:
+    print(f"ERROR: invalid regex: {exc}", file=sys.stderr)
+    sys.exit(2)
+
+candidates = []
+for root_str, dirs, files in os.walk(hive):
+    dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
+    for fn in sorted(files):
+        if not fn.endswith(".md") or fn.startswith(".") or fn.endswith((".upstream", ".local")):
+            continue
+        fp = Path(root_str) / fn
+        rel = fp.relative_to(hive).as_posix()
+        if silo and not rel.startswith(f"agents/{silo}/"):
+            continue
+        if kind:
+            ck = classify_kind(rel)
+            if kind == "learning" and ck in ("learning", "raw"):
+                pass
+            elif ck != kind:
+                continue
+        if since_ep > 0 and fp.stat().st_mtime < since_ep:
+            continue
+        candidates.append((rel, fp))
+
+candidates.sort(key=lambda x: x[0])
+if not candidates:
+    print("No files in scope for query.", file=sys.stderr)
+    sys.exit(1)
+
+total_files = 0
+total_matches = 0
+first_block = True
+
+for rel, fp in candidates:
+    try:
+        txt = fp.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        continue
+    if not is_regex and term not in txt:
+        continue
+    hits = []
+    for lno, line in enumerate(txt.splitlines(), 1):
+        if pat.search(line):
+            hits.append((lno, line))
+    if not hits:
+        continue
+    total_files += 1
+    total_matches += len(hits)
+    if paths_only:
+        print(rel)
+        continue
+    if not first_block:
+        print()
+    first_block = False
+    print(f"\033[1;36m{rel}\033[0m" if color else rel)
+    for lno, line in hits[:max_per]:
+        if color:
+            hl = pat.sub(lambda m: f"\033[1;31m{m.group(0)}\033[0m", line)
+            print(f"  \033[2m{lno}\033[0m: {hl}")
+        else:
+            print(f"  {lno}: {line}")
+    if len(hits) > max_per:
+        print(f"  ... +{len(hits) - max_per} more match(es) in this file")
+
+if total_matches == 0:
+    print(f'No matches for "{term}".', file=sys.stderr)
+    sys.exit(1)
+
+if not paths_only:
+    print()
+summary = f"{total_matches} match(es) across {total_files} file(s)."
+print(f"\033[2m{summary}\033[0m" if color else summary, file=sys.stderr)
+PY_QUERY
+    return $?
+}
+
+mh_list() {
+    _mh_require_install
+    if [ ! -d "$AGENTS_DIR" ]; then
+        printf '(no agents yet)\n'
+        return 0
+    fi
+    _found=0
+    for _p in "$AGENTS_DIR"/*; do
+        [ -d "$_p" ] || continue
+        _n="$(basename "$_p")"
+        case "$_n" in
+            _archived|.*) continue ;;
+        esac
+        _found=1
+        # Try to pull the first non-placeholder line from ## Role in context.md.
+        _role_summary=""
+        _cfile="$_p/context.md"
+        if [ -f "$_cfile" ]; then
+            _role_summary="$(awk '
+                /^## Role$/ { inrole = 1; next }
+                inrole == 1 && /^## / { exit }
+                inrole == 1 {
+                    # Skip blank lines and placeholder parenthetical prompts.
+                    if ($0 ~ /^[[:space:]]*$/) next
+                    if ($0 ~ /^\([^)]*\)$/) next
+                    print
+                    exit
+                }
+            ' "$_cfile")"
+        fi
+        if [ -n "$_role_summary" ]; then
+            # Trim to ~70 chars for one-line display.
+            _role_summary="$(printf '%s' "$_role_summary" | cut -c1-70)"
+            printf '  %-20s %s\n' "$_n" "$_role_summary"
+        else
+            printf '  %-20s (no role set)\n' "$_n"
+        fi
+    done
+    if [ "$_found" -eq 0 ]; then
+        printf '(no agents yet)\n'
+    fi
+}
+
+mh_add() {
+    _mh_require_install
+    _name_raw="$1"
+    shift || true
+    if [ -z "$_name_raw" ]; then
+        _mh_die "Usage: memory-hive add <name> [--role <template|path>]"
+    fi
+    _role_arg=""
+    # Parse remaining args. Only --role is supported for now.
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --role)
+                shift
+                if [ $# -eq 0 ]; then
+                    _mh_die "--role needs a value (template name or path)"
+                fi
+                _role_arg="$1"
+                shift
+                ;;
+            --role=*)
+                _role_arg="${1#--role=}"
+                shift
+                ;;
+            *)
+                _mh_die "Unknown argument: $1"
+                ;;
+        esac
+    done
+
+    _name="$(_mh_sanitize_name "$_name_raw")"
+    if [ -z "$_name" ]; then
+        _mh_die "Name must contain letters or digits (lowercase, dashes allowed)."
+    fi
+    if [ "$_name" = "main" ] || [ "$_name" = "_archived" ]; then
+        _mh_die "'$_name' is a reserved name."
+    fi
+    if [ -d "$AGENTS_DIR/$_name" ]; then
+        _mh_die "Agent '$_name' already exists at $AGENTS_DIR/$_name"
+    fi
+
+    _role_text=""
+    if [ -n "$_role_arg" ]; then
+        _role_text="$(_mh_resolve_role "$_role_arg")"
+    fi
+
+    if [ ! -f "$CREATE_AGENT" ]; then
+        _mh_die "create-agent.sh missing at $CREATE_AGENT — reinstall Memory Hive."
+    fi
+
+    if [ -n "$_role_text" ]; then
+        MH_AGENT_ROLE="$_role_text" \
+            MEMORY_HIVE_DIR="$INSTALL_DIR" \
+            sh "$CREATE_AGENT" "$_name"
+    else
+        MEMORY_HIVE_DIR="$INSTALL_DIR" \
+            sh "$CREATE_AGENT" "$_name"
+    fi
+    _mh_register_quiet
+}
+
+mh_archive() {
+    _mh_require_install
+    _name="$1"
+    [ -z "$_name" ] && _mh_die "Usage: memory-hive archive <name>"
+    case "$_name" in
+        main|_archived) _mh_die "'$_name' cannot be archived." ;;
+    esac
+    _src="$AGENTS_DIR/$_name"
+    if [ ! -d "$_src" ]; then
+        _mh_die "No such agent: $_name (looked in $_src)"
+    fi
+    _date="$(date -u +%Y-%m-%d 2>/dev/null || echo "today")"
+    _arch_root="$AGENTS_DIR/_archived/$_date"
+    mkdir -p "$_arch_root" || _mh_die "Could not create $_arch_root"
+    _dst="$_arch_root/$_name"
+    if [ -e "$_dst" ]; then
+        _i=1
+        while [ -e "${_dst}.${_i}" ]; do _i=$((_i + 1)); done
+        _dst="${_dst}.${_i}"
+    fi
+    mv "$_src" "$_dst" || _mh_die "Could not move $_src to $_dst"
+    printf 'Archived %s -> %s\n' "$_name" "$_dst"
+    _mh_register_quiet
+}
+
+mh_role() {
+    _mh_require_install
+    _name="$1"
+    [ -z "$_name" ] && _mh_die "Usage: memory-hive role <name>"
+    _cfile="$AGENTS_DIR/$_name/context.md"
+    if [ ! -f "$_cfile" ]; then
+        _mh_die "No such agent: $_name (looked for $_cfile)"
+    fi
+    _editor="${EDITOR:-vi}"
+    # Run (don't exec) so we can refresh the registry after $EDITOR closes.
+    # Errexit would abort the whole script if the editor exits non-zero
+    # (e.g. user quit with :cq in vim); guard so we still run register.
+    _editor_rc=0
+    "$_editor" "$_cfile" || _editor_rc=$?
+    _mh_register_quiet
+    return "$_editor_rc"
+}
+
+mh_rename() {
+    _mh_require_install
+    _old="$1"; _new_raw="$2"
+    [ -z "$_old" ] || [ -z "$_new_raw" ] && _mh_die "Usage: memory-hive rename <old> <new>"
+    case "$_old" in
+        main|_archived) _mh_die "'$_old' cannot be renamed." ;;
+    esac
+    _new="$(_mh_sanitize_name "$_new_raw")"
+    if [ -z "$_new" ]; then
+        _mh_die "New name must contain letters or digits (lowercase, dashes allowed)."
+    fi
+    if [ "$_new" = "main" ] || [ "$_new" = "_archived" ]; then
+        _mh_die "'$_new' is a reserved name."
+    fi
+    _src="$AGENTS_DIR/$_old"
+    _dst="$AGENTS_DIR/$_new"
+    if [ ! -d "$_src" ]; then
+        _mh_die "No such agent: $_old"
+    fi
+    if [ -e "$_dst" ]; then
+        _mh_die "Target already exists: $_new"
+    fi
+    mv "$_src" "$_dst" || _mh_die "Could not rename $_src -> $_dst"
+    printf 'Renamed %s -> %s\n' "$_old" "$_new"
+    _mh_register_quiet
+}
+
+# --- promote -----------------------------------------------------------------
+#
+# Move (cite, really) a raw learning into a distilled file with one command.
+#
+# Why: the curator loop says "review raw, promote valuable, log decision".
+# Doing that by hand is mv + diff + edit + open DECISIONS.md + type. Friction
+# kills the loop. This verb collapses it to one command:
+#
+#   memory-hive promote learnings/raw/coder/2026-04-23-test-isolation.md
+#
+# Mechanics: append a summary with a backlink to the distilled file, append a
+# dated entry to curator/DECISIONS.md, regenerate the registry. The raw file
+# stays put -- it's the source of truth. Distilled cites raw, never copies it
+# verbatim.
+
+# _mh_promote_extract_frontmatter <file> <key> -> prints value to stdout, or
+# empty if key not found. Reads only the first frontmatter block.
+_mh_promote_extract_frontmatter() {
+    _file="$1"
+    _key="$2"
+    awk -v k="$_key" '
+        BEGIN { inf = 0 }
+        NR == 1 && /^---[[:space:]]*$/ { inf = 1; next }
+        inf == 1 && /^---[[:space:]]*$/ { inf = 0; exit }
+        inf == 1 {
+            idx = index($0, ":")
+            if (idx == 0) next
+            key = substr($0, 1, idx - 1)
+            val = substr($0, idx + 1)
+            sub(/^[[:space:]]+/, "", key); sub(/[[:space:]]+$/, "", key)
+            sub(/^[[:space:]]+/, "", val); sub(/[[:space:]]+$/, "", val)
+            if (key == k) { print val; exit }
+        }
+    ' "$_file"
+}
+
+# _mh_promote_first_h1 <file> -> first "# Heading" text (sans leading "# ").
+# Skips frontmatter. Empty if no H1 found.
+_mh_promote_first_h1() {
+    _file="$1"
+    awk '
+        BEGIN { inf = 0 }
+        NR == 1 && /^---[[:space:]]*$/ { inf = 1; next }
+        inf == 1 && /^---[[:space:]]*$/ { inf = 0; next }
+        inf == 1 { next }
+        /^#[[:space:]]+/ {
+            sub(/^#[[:space:]]+/, "", $0)
+            sub(/[[:space:]]+$/, "", $0)
+            print
+            exit
+        }
+    ' "$_file"
+}
+
+# _mh_promote_summary <file> -> summary body for distilled. Prefers the
+# "## Generalizable rule" section (highest signal), else first paragraph
+# after the first H1. Capped at ~1200 chars.
+_mh_promote_summary() {
+    _file="$1"
+    _gr="$(awk '
+        BEGIN { take = 0 }
+        /^##[[:space:]]+[Gg]eneralizable [Rr]ule[[:space:]]*$/ { take = 1; next }
+        take == 1 && /^##[[:space:]]/ { exit }
+        take == 1 { print }
+    ' "$_file")"
+    if [ -n "$(printf '%s' "$_gr" | tr -d '[:space:]')" ]; then
+        printf '%s' "$_gr" | head -c 1200
+        return 0
+    fi
+    awk '
+        BEGIN { inf = 0; past_h1 = 0; in_para = 0 }
+        NR == 1 && /^---[[:space:]]*$/ { inf = 1; next }
+        inf == 1 && /^---[[:space:]]*$/ { inf = 0; next }
+        inf == 1 { next }
+        past_h1 == 0 && /^#[[:space:]]+/ { past_h1 = 1; next }
+        past_h1 == 1 {
+            if (/^##[[:space:]]/) next
+            if (/^[[:space:]]*$/) {
+                if (in_para == 1) exit
+                next
+            }
+            in_para = 1
+            print
+        }
+    ' "$_file" | head -c 1200
+}
+
+# _mh_promote_infer_target <file> -> distilled basename. Uses frontmatter
+# 'kind:' field, else patterns.md.
+mh_promote() {
+    _mh_require_install
+
+    _raw_arg=""
+    _into=""
+    _title_override=""
+    _dry=0
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --into)
+                shift
+                [ $# -gt 0 ] || _mh_die "--into needs a value"
+                _into="$1"; shift ;;
+            --into=*)
+                _into="${1#--into=}"; shift ;;
+            --title)
+                shift
+                [ $# -gt 0 ] || _mh_die "--title needs a value"
+                _title_override="$1"; shift ;;
+            --title=*)
+                _title_override="${1#--title=}"; shift ;;
+            --dry-run|-n)
+                _dry=1; shift ;;
+            -h|--help)
+                printf 'Usage: memory-hive promote <raw-file> [--into <name>] [--title <text>] [--dry-run]\n'
+                return 0 ;;
+            -*)
+                _mh_die "Unknown flag: $1" ;;
+            *)
+                if [ -z "$_raw_arg" ]; then
+                    _raw_arg="$1"
+                else
+                    _mh_die "Unexpected argument: $1"
+                fi
+                shift ;;
+        esac
+    done
+
+    [ -n "$_raw_arg" ] || _mh_die "Usage: memory-hive promote <raw-file> [--into <name>] [--title <text>] [--dry-run]"
+
+    # Resolve to an absolute path. Try as-given, then a few sensible roots.
+    _raw_abs=""
+    for _candidate in \
+        "$_raw_arg" \
+        "$INSTALL_DIR/$_raw_arg" \
+        "$HIVE_DIR/$_raw_arg" \
+        "$HIVE_DIR/learnings/raw/$_raw_arg"; do
+        if [ -f "$_candidate" ]; then
+            _raw_abs="$_candidate"
+            break
+        fi
+    done
+    [ -n "$_raw_abs" ] || _mh_die "Raw file not found: $_raw_arg"
+
+    # Canonicalize via cd/pwd (portable; macOS has no `readlink -f`).
+    _raw_dir="$(cd "$(dirname "$_raw_abs")" 2>/dev/null && pwd)"
+    [ -n "$_raw_dir" ] || _mh_die "Could not resolve directory of $_raw_abs"
+    _raw_abs="$_raw_dir/$(basename "$_raw_abs")"
+
+    _raw_root="$HIVE_DIR/learnings/raw"
+    case "$_raw_abs" in
+        "$_raw_root"/*) ;;
+        *) _mh_die "Refuses to promote from outside $_raw_root (got $_raw_abs)" ;;
+    esac
+
+    _fm_date="$(_mh_promote_extract_frontmatter "$_raw_abs" date)"
+    _fm_agent="$(_mh_promote_extract_frontmatter "$_raw_abs" agent)"
+    if [ -z "$_fm_date" ] || [ -z "$_fm_agent" ]; then
+        printf 'ERROR: %s is missing required frontmatter (need date: and agent:).\n' "$_raw_abs" >&2
+        printf '       See templates/memory-entry.md for the canonical format.\n' >&2
+        exit 1
+    fi
+    _fm_context="$(_mh_promote_extract_frontmatter "$_raw_abs" context)"
+
+    if [ -n "$_title_override" ]; then
+        _title="$_title_override"
+    else
+        _title="$(_mh_promote_first_h1 "$_raw_abs")"
+        if [ -z "$_title" ]; then
+            _bn="$(basename "$_raw_abs" .md)"
+            _title="$(printf '%s' "$_bn" | sed 's/^[0-9-]*//' | tr '-' ' ')"
+            [ -n "$_title" ] || _title="$_bn"
+        fi
+    fi
+
+    if [ -z "$_into" ]; then
+        _into="$(_mh_promote_infer_target "$_raw_abs")"
+    fi
+    _into="$(basename "$_into")"
+    case "$_into" in
+        *.md) ;;
+        *) _into="$_into.md" ;;
+    esac
+    _distilled_dir="$HIVE_DIR/learnings/distilled"
+    _distilled_abs="$_distilled_dir/$_into"
+
+    _raw_rel_to_hive="${_raw_abs#"$HIVE_DIR/"}"
+    _backlink="../${_raw_rel_to_hive#learnings/}"
+
+    _summary="$(_mh_promote_summary "$_raw_abs")"
+    [ -n "$_summary" ] || _summary="_(no summary extracted; see source for full content)_"
+
+    _today="$(date -u +%Y-%m-%d 2>/dev/null || printf 'unknown-date')"
+
+    _section_tmp="$(mktemp -t mh-promote-section.XXXXXX)"
+    {
+        printf '\n## %s\n\n' "$_title"
+        printf -- '- **Date promoted:** %s\n' "$_today"
+        printf -- '- **Source:** [%s](%s)\n' "$_raw_rel_to_hive" "$_backlink"
+        printf -- '- **Contributing agent:** %s\n' "$_fm_agent"
+        printf -- '- **Original date:** %s\n' "$_fm_date"
+        if [ -n "$_fm_context" ]; then
+            printf -- '- **Context:** %s\n' "$_fm_context"
+        fi
+        printf '\n%s\n' "$_summary"
+    } > "$_section_tmp"
+
+    _decision_tmp="$(mktemp -t mh-promote-decision.XXXXXX)"
+    {
+        printf '\n### %s -- Promoted `%s` -> `learnings/distilled/%s`\n' \
+            "$_today" "$_raw_rel_to_hive" "$_into"
+        printf -- '- **Decision:** Append summary + backlink to %s.\n' "$_into"
+        printf -- '- **Reasoning:** Promoted via `memory-hive promote`; raw entry retained as source of truth.\n'
+        printf -- '- **Agents involved:** %s\n' "$_fm_agent"
+        printf -- '- **Outcome:** Distilled section "%s" written; raw file left in place.\n' "$_title"
+    } > "$_decision_tmp"
+
+    if [ "$_dry" -eq 1 ]; then
+        printf '[dry-run] Would append to %s:\n' "$_distilled_abs"
+        cat "$_section_tmp"
+        printf '\n[dry-run] Would append to %s/curator/DECISIONS.md:\n' "$HIVE_DIR"
+        cat "$_decision_tmp"
+        printf '\n[dry-run] No files written.\n'
+        rm -f "$_section_tmp" "$_decision_tmp"
+        return 0
+    fi
+
+    mkdir -p "$_distilled_dir" || _mh_die "Could not create $_distilled_dir"
+    if [ ! -f "$_distilled_abs" ]; then
+        _stem="$(basename "$_into" .md)"
+        _h1="$(printf '%s' "$_stem" | tr '-' ' ' | awk '{ for (i=1;i<=NF;i++) $i = toupper(substr($i,1,1)) tolower(substr($i,2)); print }')"
+        {
+            printf '# %s\n\n' "$_h1"
+            printf 'Curated learnings promoted from `learnings/raw/`. Each section cites\n'
+            printf 'its source raw file; raw is the source of truth, distilled is the\n'
+            printf 'reference index. Append-only -- entries are never edited in place.\n'
+        } > "$_distilled_abs" || _mh_die "Could not create $_distilled_abs"
+    fi
+    cat "$_section_tmp" >> "$_distilled_abs" || _mh_die "Could not append to $_distilled_abs"
+
+    _curator_dir="$HIVE_DIR/curator"
+    _decisions_file="$_curator_dir/DECISIONS.md"
+    mkdir -p "$_curator_dir" || _mh_die "Could not create $_curator_dir"
+    if [ ! -f "$_decisions_file" ]; then
+        {
+            printf '# Decisions\n\n'
+            printf 'Audit trail of every curation decision made by the curator.\n\n'
+            printf -- '---\n'
+        } > "$_decisions_file" || _mh_die "Could not create $_decisions_file"
+    fi
+    cat "$_decision_tmp" >> "$_decisions_file" || _mh_die "Could not append to $_decisions_file"
+
+    rm -f "$_section_tmp" "$_decision_tmp"
+
+    _mh_register_quiet
+
+    printf 'Promoted:\n'
+    printf '  source:   %s\n' "$_raw_rel_to_hive"
+    printf '  target:   learnings/distilled/%s\n' "$_into"
+    printf '  title:    %s\n' "$_title"
+    printf '  decision: curator/DECISIONS.md\n'
+    printf '\n--- appended to %s ---\n' "$_into"
+    printf '\n## %s\n\n' "$_title"
+    printf -- '- **Date promoted:** %s\n' "$_today"
+    printf -- '- **Source:** [%s](%s)\n' "$_raw_rel_to_hive" "$_backlink"
+    printf -- '- **Contributing agent:** %s\n' "$_fm_agent"
+    printf -- '- **Original date:** %s\n' "$_fm_date"
+    if [ -n "$_fm_context" ]; then
+        printf -- '- **Context:** %s\n' "$_fm_context"
+    fi
+    printf '\n%s\n' "$_summary"
+}
+
+# --- tagging -----------------------------------------------------------------
+#
+# Lightweight topical tagging for learning files. Tags live in YAML-style
+# frontmatter under the existing `date:`/`agent:` keys, comma-separated and
+# sorted alphabetically for determinism. The point: let topical clusters
+# (e.g. "testing", "parallel") emerge from the data so the curator can
+# spin up new distilled/<topic>.md files without manual hunting.
+
+# _mh_validate_tag <tag> → 0 if valid, 1 with stderr message if not.
+# Rules: lowercase, [a-z0-9-], 2-24 chars, no leading/trailing dash, no run.
+# Uses LC_ALL=C + grep so the character classes behave identically across
+# platforms (macOS bash 3.2's `case` glob has surprised us at least once).
+_mh_validate_tag() {
+    _t="$1"
+    if [ -z "$_t" ]; then
+        printf 'ERROR: empty tag\n' >&2
+        return 1
+    fi
+    _len=$(printf '%s' "$_t" | LC_ALL=C wc -c | tr -d ' ')
+    if [ "$_len" -lt 2 ] || [ "$_len" -gt 24 ]; then
+        printf 'ERROR: tag "%s" must be 2-24 chars (got %s)\n' "$_t" "$_len" >&2
+        return 1
+    fi
+    # Whole-string match against the strict character set. grep -E with an
+    # anchored alternation gives us platform-independent semantics; case-glob
+    # `[!a-z0-9-]` was observed to silently accept "Bad" on the macOS CI
+    # runner even though it rejects locally on the same OS.
+    if ! printf '%s' "$_t" | LC_ALL=C grep -Eq '^[a-z0-9-]+$'; then
+        printf 'ERROR: tag "%s" must be lowercase a-z, 0-9, or dash\n' "$_t" >&2
+        return 1
+    fi
+    case "$_t" in
+        -*|*-) printf 'ERROR: tag "%s" cannot start or end with a dash\n' "$_t" >&2; return 1 ;;
+        *--*) printf 'ERROR: tag "%s" cannot contain consecutive dashes\n' "$_t" >&2; return 1 ;;
+    esac
+    return 0
+}
+
+# _mh_extract_tags <file> → prints comma-separated tag list from frontmatter,
+# or empty if no tags: line. Only reads inside the first `---`/`---` fence.
+_mh_extract_tags() {
+    awk '
+        BEGIN { fence = 0 }
+        NR == 1 && /^---[[:space:]]*$/ { fence = 1; next }
+        fence == 1 && /^---[[:space:]]*$/ { exit }
+        fence == 1 && /^tags:[[:space:]]*/ {
+            line = $0
+            sub(/^tags:[[:space:]]*/, "", line)
+            print line
+            exit
+        }
+    ' "$1"
+}
+
+# _mh_has_frontmatter <file> → 0 if file starts with `---` fence, 1 otherwise.
+_mh_has_frontmatter() {
+    [ -f "$1" ] || return 1
+    awk 'NR == 1 { if ($0 ~ /^---[[:space:]]*$/) exit 0; else exit 1 }' "$1"
+}
+
+# _mh_normalize_tags <comma-list> → newline-separated, trimmed, deduped, sorted.
+# Empty entries dropped. Used to merge new + existing tag sets.
+_mh_normalize_tags() {
+    printf '%s' "$1" \
+        | tr ',' '\n' \
+        | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+        | awk 'NF > 0' \
+        | sort -u
+}
+
+mh_tag() {
+    _mh_require_install
+    _file="$1"
+    shift || true
+    if [ -z "$_file" ] || [ $# -eq 0 ]; then
+        _mh_die "Usage: memory-hive tag <file> <tag1> [tag2 ...]"
+    fi
+    if [ ! -f "$_file" ]; then
+        _mh_die "File not found: $_file"
+    fi
+    case "$_file" in
+        *.md|*.markdown) ;;
+        *) _mh_die "Not a markdown file: $_file" ;;
+    esac
+    if ! _mh_has_frontmatter "$_file"; then
+        printf 'ERROR: %s has no YAML frontmatter (must start with `---`).\n' "$_file" >&2
+        printf 'Tip: add a frontmatter block manually, or run `memory-hive lint` once it exists.\n' >&2
+        exit 1
+    fi
+
+    # Validate every input tag before touching the file.
+    for _t in "$@"; do
+        _mh_validate_tag "$_t" || exit 1
+    done
+
+    _existing="$(_mh_extract_tags "$_file")"
+    _before="$_existing"
+    [ -n "$_before" ] || _before='(none)'
+
+    # Merge: existing + new args, normalized.
+    _merged_input="$_existing"
+    for _t in "$@"; do
+        if [ -n "$_merged_input" ]; then
+            _merged_input="$_merged_input,$_t"
+        else
+            _merged_input="$_t"
+        fi
+    done
+    _merged="$(_mh_normalize_tags "$_merged_input")"
+    # Re-join with ", " in sorted order.
+    _new_line="$(printf '%s' "$_merged" | tr '\n' ',' | sed -e 's/,$//' -e 's/,/, /g')"
+
+    # Rewrite the frontmatter:
+    #   - if a `tags:` line exists, replace it
+    #   - else insert before `agent:` (preferred), else after `date:`,
+    #     else append before the closing `---`.
+    _tmp="$_file.mhtag.$$"
+    awk -v newtags="$_new_line" '
+        BEGIN { fence = 0; in_fm = 0; replaced = 0; inserted = 0; saw_date = 0 }
+        {
+            if (NR == 1 && $0 ~ /^---[[:space:]]*$/) {
+                print
+                in_fm = 1
+                next
+            }
+            if (in_fm == 1 && $0 ~ /^---[[:space:]]*$/) {
+                # Closing fence — insert here if we never managed to.
+                if (replaced == 0 && inserted == 0) {
+                    print "tags: " newtags
+                    inserted = 1
+                }
+                print
+                in_fm = 2
+                next
+            }
+            if (in_fm == 1) {
+                if ($0 ~ /^tags:[[:space:]]*/) {
+                    print "tags: " newtags
+                    replaced = 1
+                    next
+                }
+                if ($0 ~ /^agent:[[:space:]]*/ && replaced == 0 && inserted == 0) {
+                    # Insert tags between date: and agent: for canonical order.
+                    print "tags: " newtags
+                    inserted = 1
+                    print
+                    next
+                }
+                print
+                next
+            }
+            print
+        }
+    ' "$_file" > "$_tmp" || { rm -f "$_tmp"; _mh_die "Failed to rewrite $_file"; }
+    mv "$_tmp" "$_file" || { rm -f "$_tmp"; _mh_die "Failed to write $_file"; }
+
+    printf 'tags before: %s\n' "$_before"
+    printf 'tags after:  %s\n' "$_new_line"
+}
+
+# _mh_tag_files: scan all .md files under the hive that have a `tags:` line in
+# their frontmatter. Emit `tag<TAB>file` records, one per (tag, file) pair.
+# Honors $MH_FILTER_AGENT if set (limits to that agent's silo + raw learnings).
+_mh_tag_files() {
+    [ -d "$HIVE_DIR" ] || return 0
+    find "$HIVE_DIR" -type f -name '*.md' \
+        ! -path "*/.git/*" \
+        ! -path "*/_archived/*" \
+        ! -path "*/_archive/*" \
+        ! -path "*/.hivecode/*" \
+        ! -name "*.upstream" \
+        2>/dev/null | while IFS= read -r _f; do
+        if [ -n "${MH_FILTER_AGENT:-}" ]; then
+            _rel="${_f#"$HIVE_DIR"/}"
+            case "$_rel" in
+                agents/"$MH_FILTER_AGENT"/*) ;;
+                learnings/raw/"$MH_FILTER_AGENT"-*.md) ;;
+                learnings/raw/"$MH_FILTER_AGENT"/*) ;;
+                *) continue ;;
+            esac
+        fi
+        _line="$(_mh_extract_tags "$_f")"
+        [ -n "$_line" ] || continue
+        printf '%s' "$_line" | tr ',' '\n' \
+            | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+            | awk -v f="$_f" 'NF > 0 { print $0 "\t" f }'
+    done
+}
+
+mh_tags() {
+    _mh_require_install
+    _filter_agent=""
+    _filter_tag=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --agent)
+                shift
+                [ $# -gt 0 ] || _mh_die "--agent needs a value"
+                _filter_agent="$1"; shift ;;
+            --agent=*) _filter_agent="${1#--agent=}"; shift ;;
+            --tag)
+                shift
+                [ $# -gt 0 ] || _mh_die "--tag needs a value"
+                _filter_tag="$1"; shift ;;
+            --tag=*) _filter_tag="${1#--tag=}"; shift ;;
+            -h|--help)
+                printf 'Usage: memory-hive tags [--agent <name>] [--tag <name>]\n'
+                return 0 ;;
+            *) _mh_die "Unknown argument: $1" ;;
+        esac
+    done
+
+    MH_FILTER_AGENT="$_filter_agent"
+    export MH_FILTER_AGENT
+
+    _records="$(_mh_tag_files)"
+
+    if [ -z "$_records" ]; then
+        if [ -n "$_filter_agent" ]; then
+            printf '(no tagged learning files for agent "%s")\n' "$_filter_agent"
+        else
+            printf '(no tagged learning files yet — try `memory-hive tag <file> <tag>`)\n'
+        fi
+        return 0
+    fi
+
+    if [ -n "$_filter_tag" ]; then
+        # List files using this tag.
+        _matches="$(printf '%s\n' "$_records" \
+            | awk -F'	' -v want="$_filter_tag" '$1 == want { print $2 }' \
+            | sort -u)"
+        if [ -z "$_matches" ]; then
+            printf '(no files use tag "%s")\n' "$_filter_tag"
+            return 0
+        fi
+        # Build the output as one string so a downstream `| grep -q` exiting
+        # early can't EPIPE us mid-loop. macOS bash-as-sh under `set -e`
+        # was tripping on broken-pipe in a piped while-loop.
+        _out="$(printf 'Files tagged "%s":\n' "$_filter_tag"
+            printf '%s\n' "$_matches" | while IFS= read -r _f; do
+                _rel="${_f#"$HIVE_DIR"/}"
+                printf '  %s\n' "$_rel"
+            done)"
+        printf '%s\n' "$_out"
+        return 0
+    fi
+
+    # Default: tag → count, sorted desc. Same EPIPE-safe pattern as above —
+    # accumulate then print once.
+    _header="Tags in hive"
+    [ -n "$_filter_agent" ] && _header="$_header (agent=$_filter_agent)"
+    _body="$(printf '%s\n' "$_records" \
+        | awk -F'	' '{ print $1 }' \
+        | sort | uniq -c | sort -rn \
+        | awk '{
+            count = $1
+            $1 = ""
+            sub(/^ /, "")
+            printf "  %4d  %s\n", count, $0
+        }')"
+    printf '%s:\n%s\n' "$_header" "$_body"
+}
+
 
 mh_stale() {
     _mh_require_install

@@ -148,14 +148,12 @@ _safe_merge_dir() {
         if [ -e "$_d" ]; then
             if cmp -s "$_s" "$_d" 2>/dev/null; then
                 : # identical — nothing to do
-            elif [ "$SYNC_MODE" = "1" ]; then
-                # Update mode: upstream wins for shared content. Back up the
-                # user's version as .local so nothing is irrecoverably lost.
-                cp "$_d" "$_d.local" 2>/dev/null || true
-                cp "$_s" "$_d" || die "Failed to update $rel in $_dst"
             else
-                # Default (install mode): never overwrite. Drop the upstream
-                # version alongside for review.
+                # Never overwrite populated local hive content -- not on first
+                # install and not on update. Shared files a user may have
+                # filled in (knowledge/, learnings/distilled/, index.md,
+                # registry/) must survive; the upstream copy lands beside them
+                # as <file>.upstream for a manual diff.
                 cp "$_s" "$_d.upstream" 2>/dev/null || true
             fi
         else
@@ -182,12 +180,7 @@ for entry in "$TMP_DIR/memory-hive/hive/"* "$TMP_DIR/memory-hive/hive/".[!.]*; d
     elif [ -f "$entry" ] && [ -f "$target" ]; then
         # File collision at hive root.
         if ! cmp -s "$entry" "$target" 2>/dev/null; then
-            if [ "$SYNC_MODE" = "1" ]; then
-                cp "$target" "$target.local" 2>/dev/null || true
-                cp "$entry" "$target" || die "Failed to update $name in $HIVE_DIR"
-            else
-                cp "$entry" "$target.upstream" 2>/dev/null || true
-            fi
+            cp "$entry" "$target.upstream" 2>/dev/null || true
         fi
     else
         # Type mismatch (rare) — leave the user's version alone, stash upstream.
@@ -724,8 +717,10 @@ fi
 _hooks_src_dir="$TMP_DIR/memory-hive/templates/hooks"
 if [ -d "$_hooks_src_dir" ]; then
     mkdir -p "$INSTALL_DIR/hooks" 2>/dev/null || true
-    for _hk in "$_hooks_src_dir"/*.sh; do
+    for _hk in "$_hooks_src_dir"/*; do
         [ -f "$_hk" ] || continue
+        # Ship every hook file: the wrappers are .sh, the shared evaluator
+        # behind them is stop_common.py.
         _hk_dst="$INSTALL_DIR/hooks/$(basename "$_hk")"
         # Stage + rename for the same reason as the helper loop: a hook
         # could be mid-execution while an update refreshes it.

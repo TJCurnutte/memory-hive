@@ -214,8 +214,10 @@ described below.
 In addition to the managed block, the installer renders and writes a
 native Claude Code Agent Skill to `~/.claude/skills/memory-hive/SKILL.md`.
 
-The **managed block** is the always-on boot contract: every session hydrates
-from the hive before responding and writes back after non-trivial work. The
+The **managed block** is the always-on reminder: on-demand recall when prior
+work matters, one written line after substantive work, and the write-scope lane
+rule. It deliberately does *not* ask an agent to read `index.md` or whole
+`log.md` files on boot — that cost grows with the hive and dwarfs the task. The
 **Agent Skill** is the on-demand depth layer: Claude Code loads only the
 skill's one-line description into every session and pulls the full body
 — retrieval verb guide, exact raw-learning frontmatter that passes lint,

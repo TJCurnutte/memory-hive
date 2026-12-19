@@ -3,8 +3,9 @@
 # template placeholders rendered by install.sh; backticks in printf are
 # literal markdown.
 # Memory Hive SessionStart hook (installed by install.sh, paths rendered).
-# Injects hive hydration into new Claude Code sessions as additionalContext,
-# so booting from memory is mechanical instead of prompt-compliance.
+# Injects a compact, on-demand hydration note into new sessions as
+# additionalContext: who the operator is, the active silo id, and how to pull
+# task-specific memory without reading whole log files.
 #
 # Contract: NEVER break a session. Any failure path exits 0 with no output.
 # Runtime kill switch: MEMORY_HIVE_HOOKS_DISABLE=1.
@@ -24,15 +25,10 @@ CTX_FILE="$(mktemp 2>/dev/null)" || exit 0
 trap 'rm -f "$CTX_FILE"' EXIT INT TERM
 
 {
-    if ! sh "$INSTALL_DIR/memory-hive" recall bundle "session hydrate for $AGENT" --for-agent "$AGENT" --max-tokens 1200 --cache 2>/dev/null; then
-        if ! sh "$INSTALL_DIR/memory-hive" bundle --for "$AGENT" --max-tokens 1200 2>/dev/null; then
-            sed -n '1,40p' "$HIVE_DIR/index.md" 2>/dev/null
-        fi
+    if [ -f "$HIVE_DIR/knowledge/HUMAN_CONTEXT.md" ]; then
+        sed -n '1,35p' "$HIVE_DIR/knowledge/HUMAN_CONTEXT.md" 2>/dev/null
     fi
-    printf '\n'
-    printf 'Orchestration: run memory-hive orchestrate before substantive work unless prompt opts out of optimize.\n'
-    printf 'Full operating contract on demand: `memory-hive guide [paths|id|hydrate|retrieve|write|lanes|curate|health]`.\n'
-    printf 'Task-end ritual is mandatory before finishing non-trivial work: `memory-hive guide write`.\n'
+    printf '\nMemory Hive ready (agent: `%s`). Do NOT read full `log.md` or `index.md` on boot. Pull task-specific memories on demand with `memory-hive recall bundle "<task>" --for %s --max-tokens 1200 --cache` (or MCP `ask_hive`). Log only substantive changes at task end (`memory-hive log --agent %s "<outcome>"`).\n' "$AGENT" "$AGENT" "$AGENT"
 } > "$CTX_FILE" 2>/dev/null
 
 MH_AGENT="$AGENT" MH_HIVE="$HIVE_DIR" MH_PAYLOAD="$_payload" \
@@ -49,13 +45,13 @@ if not body.strip():
 model = ""
 try:
     payload = json.loads(os.environ.get("MH_PAYLOAD") or "{}")
-    model = str(payload.get("model") or "").strip()
+    if isinstance(payload, dict):
+        model = str(payload.get("model") or "").strip()
 except Exception:
     pass
 
-header = "Memory Hive hydration (agent: %s, hive: %s%s)\n\n" % (
+header = "Memory Hive context (agent: %s%s)\n\n" % (
     os.environ.get("MH_AGENT", "main"),
-    os.environ.get("MH_HIVE", ""),
     (", model: " + model) if model else "",
 )
 print(json.dumps({
