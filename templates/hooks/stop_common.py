@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
 """Shared stop-hook evaluator for the Claude Code and Cursor/Codex hooks.
 
-One policy for every harness: nudge once per session, only when the session
-was substantive and nothing was written to the agent's log during it. The two
-shell hooks are thin wrappers that pick the response envelope:
+One policy for every harness: nudge once per day, only when the session was
+substantive and the agent has not written a dated line yet. The two shell hooks
+are thin wrappers that pick the response envelope:
 
     claude  -> {"decision": "block", "reason": ...}
     cursor  -> {"followup_message": ...}
 """
 
-import itertools
+import datetime
 import json
 import os
 import sys
-import time
 
 # A session shorter than this is Q&A, not work that owes the hive a line.
-MIN_TRANSCRIPT_LINES = 45
-# A log touched this recently is treated as already logged this session.
-FRESH_LOG_SECONDS = 1200
+MIN_TRANSCRIPT_LINES = 20
+
+
+def _logged_today(log_path: str) -> bool:
+    today = datetime.date.today().isoformat()
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            return today in f.read()
+    except OSError:
+        return True  # never nag blind
 
 
 def main() -> int:
@@ -44,19 +50,14 @@ def main() -> int:
 
     transcript = payload.get("transcript_path") or ""
     try:
-        st_tr = os.stat(transcript)
         with open(transcript, encoding="utf-8", errors="replace") as f:
-            if sum(1 for _ in itertools.islice(f, MIN_TRANSCRIPT_LINES)) < MIN_TRANSCRIPT_LINES:
-                return 0
+            lines = sum(1 for _ in f)
+        if lines < MIN_TRANSCRIPT_LINES:
+            return 0
     except Exception:
         return 0
 
-    try:
-        log_mtime = os.path.getmtime(log_path)
-        birth = getattr(st_tr, "st_birthtime", st_tr.st_ctime)
-        if log_mtime >= birth or (time.time() - log_mtime) < FRESH_LOG_SECONDS:
-            return 0
-    except Exception:
+    if _logged_today(log_path):
         return 0
 
     msg = (

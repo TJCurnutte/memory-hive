@@ -1095,13 +1095,26 @@ PLATS
         printf '  %s no raw learnings >%s days old without a curator decision\n' \
             "$_D_OK" "$_stale_days"
     else
-        if [ "${MEMORY_HIVE_STALE_STRICT:-0}" = "1" ] && [ "$_stale_count" -gt "$_stale_threshold" ]; then
-            printf '  %s %s raw learnings >%s days old in shared pool (threshold: %s)\n' \
+        if [ "$_stale_count" -gt "$_stale_threshold" ]; then
+            printf '  %s %s raw learnings >%s days old, unreviewed (threshold: %s)\n' \
                 "$_D_WARN" "$_stale_count" "$_stale_days" "$_stale_threshold"
             _warnings=$((_warnings + 1))
         else
-            printf '  %s %s raw learnings >%s days old indexed in shared pool (informational)\n' \
-                "${_D_CYAN}i${_D_RESET}" "$_stale_count" "$_stale_days"
+            printf '  %s %s raw learnings >%s days old indexed in shared pool (under threshold %s)\n' \
+                "${_D_CYAN}i${_D_RESET}" "$_stale_count" "$_stale_days" "$_stale_threshold"
+        fi
+        # Name the five oldest so the exit path is obvious. Full list: memory-hive stale.
+        _shown=0
+        while IFS='	' read -r _age _ag _path; do
+            [ -n "$_age" ] || continue
+            _shown=$((_shown + 1))
+            [ "$_shown" -gt 5 ] && break
+            _rel="${_path#"$HIVE_DIR"/}"
+            printf '       %3sd  %-18s %s\n' "$_age" "$_ag" "$_rel"
+        done < "$_stale_out"
+        if [ "$_stale_count" -gt 5 ]; then
+            printf '       ... %s more (run `memory-hive stale` for the full list)\n' \
+                $((_stale_count - 5))
         fi
     fi
     rm -f "$_stale_out"
