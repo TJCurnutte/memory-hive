@@ -6181,12 +6181,17 @@ LINTHELP
             }
             close(sizesfile)
         }
-        function flush_file(   base, nb, ok, k, needquote, msg, nseg, segs) {
+        function flush_file(   base, nb, ok, k, needquote, msg, nseg, segs, adir, dpath) {
             filecount++
             n = 0
-            base = FILENAME
+            dpath = (fpath != "" ? fpath : FILENAME)
+            base = dpath
             if ((k = index(base, "/")) > 0) {  # keep only last segment
                 while ((k = index(base, "/")) > 0) base = substr(base, k + 1)
+            }
+            if (index(dpath, rawdir "/") == 1) {
+                adir = substr(dpath, length(rawdir) + 2)
+                if ((k = index(adir, "/")) > 0) apath = substr(adir, 1, k - 1)
             }
             # 1. frontmatter open/close
             if (fm_open != 1) {
@@ -6250,7 +6255,7 @@ LINTHELP
                 emit("warn", "content: no H1 (`# Title`) found after frontmatter")
             }
             # 8. size cap
-            sz = SIZE[FILENAME] + 0
+            sz = SIZE[dpath] + 0
             if (sz >= 51200) {
                 emit("warn", "file size " sz " bytes exceeds 50KB hygiene cap")
             }
@@ -7992,6 +7997,9 @@ _mh_seed_substitute() {
         cp "$_src" "$_dst"
         return 0
     fi
+    # The gsub-only program never prints; a trailing "1" makes each line emit
+    # (with substitutions applied). Without it, seeded logs come out empty.
+    _awk_prog="${_awk_prog}1"
     awk "$_awk_prog" "$_src" > "$_dst"
 }
 
