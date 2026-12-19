@@ -2952,6 +2952,16 @@ _mh_mtime_epoch() {
     stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null
 }
 
+# _mh_stat_pairs: read NUL-separated paths on stdin, emit "mtime<TAB>path".
+# Uses BSD stat on macOS and GNU stat on Linux, normalized to one shape.
+_mh_stat_pairs() {
+  if stat -f '%m%t%N' / >/dev/null 2>&1; then
+    xargs -0 stat -f '%m%t%N' 2>/dev/null
+  else
+    xargs -0 stat -c '%Y %n' 2>/dev/null       | awk '{ mt = $1; sub(/^[0-9]+[ \t]+/, ""); printf "%s\t%s\n", mt, $0 }'
+  fi
+}
+
 # _mh_stale_raw_files [days] [agent]
 # Print stale raw learnings as TAB-separated rows: <age_days>\t<agent>\t<path>
 # (sorted by age descending — oldest first).
@@ -2986,8 +2996,10 @@ _mh_stale_raw_files() {
     # with shell built-ins only. Same output contract as before.
     # Batched mtime: one xargs+stat pass yields "mtime<TAB>path" for ALL files —
     # no per-file forks. awk then filters cutoff, emits basename/agent/path.
+    # stat is BSD on macOS (-f '%m%t%N') and GNU on Linux (-c '%Y %n'); normalize
+    # the GNU form to the same TAB-separated shape before it hits awk.
     find "$_raw_root" -name '*.md' -type f -print0 2>/dev/null \
-      | xargs -0 stat -f '%m%t%N' 2>/dev/null \
+      | _mh_stat_pairs \
       | awk -F"\t" -v cutoff="$_cutoff" -v raw="$_raw_root" \
           '$1 <= cutoff && $2 ~ raw { p=$2; n=p; sub(/.*\//,"",n); rel=p; sub("^"raw"/","",rel); a=rel; sub("/.*","",a); print n "\t" a "\t" p "\t" $1 }' \
       | sort -u > "${_tmp}.pairs"
